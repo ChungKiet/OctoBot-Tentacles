@@ -115,10 +115,13 @@ $(document).ready(function () {
             onGraphUpdate(data);
         });
         socket.on('new_data', function (data) {
-            debounce(
-                () => update_graph(data, false),
-                500
-            );
+            update_graph(data, false);
+            // also refresh the orders/trades/positions tables on this page (if present):
+            // this is the same push that already fires correctly on every order fill/cancel/create,
+            // previously only wired to the chart's order markers, never to the tables themselves
+            if (onNewOrderDataCallback !== undefined) {
+                onNewOrderDataCallback();
+            }
         });
         socket.on('error', function (data) {
             if ("missing exchange manager" === data) {
@@ -278,4 +281,13 @@ $(document).ready(function () {
 let onGraphUpdateCallback = undefined
 function registerGraphUpdateCallback(callback) {
     onGraphUpdateCallback = callback
+}
+
+// separate from onGraphUpdateCallback: fires on every order/trade update (new_data), not just graph
+// refreshes (candle_graph_update_data). Unlike onGraphUpdateCallback's usual registrant (refreshTables,
+// which only runs once), this is meant to be called repeatedly, so callers should register an
+// already-debounced function (e.g. trading.js's debouncedReloadDisplay).
+let onNewOrderDataCallback = undefined
+function registerNewOrderDataCallback(callback) {
+    onNewOrderDataCallback = callback
 }

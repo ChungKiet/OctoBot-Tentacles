@@ -371,3 +371,407 @@ async def test_register_on_reference_exchanges_if_required():
             assert result is False
             assert is_registered_mock.call_count == 2
             register_mock.assert_awaited_once()
+
+
+async def test_clamp_to_budget():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        # disabled by default (0 = no limit): values are left untouched
+        assert producer.max_base_budget == decimal.Decimal("0")
+        assert producer.max_quote_budget == decimal.Decimal("0")
+        assert producer._clamp_to_budget(decimal.Decimal("10"), decimal.Decimal("1000")) == (
+            decimal.Decimal("10"), decimal.Decimal("1000")
+        )
+
+        # budget caps clamp values that exceed them
+        producer.max_base_budget = decimal.Decimal("2")
+        producer.max_quote_budget = decimal.Decimal("100")
+        assert producer._clamp_to_budget(decimal.Decimal("10"), decimal.Decimal("1000")) == (
+            decimal.Decimal("2"), decimal.Decimal("100")
+        )
+        # values already below the cap are left untouched
+        assert producer._clamp_to_budget(decimal.Decimal("1"), decimal.Decimal("50")) == (
+            decimal.Decimal("1"), decimal.Decimal("50")
+        )
+
+
+async def test_is_volatility_guard_triggered_disabled_by_default():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        assert producer.volatility_checker is None
+        assert producer._is_volatility_guard_triggered(decimal.Decimal("1000")) is False
+
+
+async def test_is_volatility_guard_triggered_delegates_to_checker():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.volatility_checker = mock.Mock()
+        producer.volatility_checker.on_new_price = mock.Mock(return_value=(True, "price spiked"))
+        assert producer._is_volatility_guard_triggered(decimal.Decimal("1234")) is True
+        producer.volatility_checker.on_new_price.assert_called_once_with(decimal.Decimal("1234"))
+
+        producer.volatility_checker.on_new_price = mock.Mock(return_value=(False, None))
+        assert producer._is_volatility_guard_triggered(decimal.Decimal("1234")) is False
+
+
+async def test_handle_market_making_orders_widens_spread_on_volatility_guard():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        price = decimal.Decimal(1000)
+        producer.volatility_spread_multiplier = decimal.Decimal("2")
+        with mock.patch.object(
+            producer, "_get_reference_price", mock.AsyncMock(return_value=price)
+        ), mock.patch.object(
+            producer, "_get_daily_volume", mock.Mock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
+        ), mock.patch.object(
+            producer, "_is_volatility_guard_triggered", mock.Mock(return_value=True)
+        ), mock.patch.object(
+            producer.trading_mode, "get_order_book_distribution",
+            mock.Mock(side_effect=producer.trading_mode.get_order_book_distribution)
+        ) as get_distribution_mock:
+            assert await producer._handle_market_making_orders(price, SYMBOL_MARKET, "ref_price", False) is True
+            get_distribution_mock.assert_called_once_with(
+                producer.symbol_trading_config, spread_multiplier=producer.volatility_spread_multiplier
+            )
+
+
+async def test_handle_market_making_orders_does_not_rebuild_distribution_without_volatility_guard():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        price = decimal.Decimal(1000)
+        with mock.patch.object(
+            producer, "_get_reference_price", mock.AsyncMock(return_value=price)
+        ), mock.patch.object(
+            producer, "_get_daily_volume", mock.Mock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
+        ), mock.patch.object(
+            producer, "_is_volatility_guard_triggered", mock.Mock(return_value=False)
+        ), mock.patch.object(
+            producer.trading_mode, "get_order_book_distribution", mock.Mock()
+        ) as get_distribution_mock:
+            assert await producer._handle_market_making_orders(price, SYMBOL_MARKET, "ref_price", False) is True
+            get_distribution_mock.assert_not_called()
+
+
+def _make_order_notification(status, order_id="order-1", order_type=trading_enums.TradeOrderType.LIMIT.value):
+    return {
+        trading_enums.ExchangeConstantsOrderColumns.ID.value: order_id,
+        trading_enums.ExchangeConstantsOrderColumns.TYPE.value: order_type,
+        trading_enums.ExchangeConstantsOrderColumns.STATUS.value: status,
+        trading_enums.ExchangeConstantsOrderColumns.SIDE.value: "buy",
+    }
+
+
+async def test_order_notification_callback_reacts_to_fill():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        mode = producer.trading_mode
+        order = _make_order_notification(trading_enums.OrderStatus.FILLED.value)
+        with mock.patch.object(
+            producer, "order_filled_callback", mock.AsyncMock()
+        ) as filled_mock, mock.patch.object(
+            producer, "order_cancelled_callback", mock.AsyncMock()
+        ) as cancelled_mock:
+            await mode._order_notification_callback(
+                "safetrade", exchange_manager.id, "BTC", symbol, order, "state_transition", True
+            )
+            filled_mock.assert_awaited_once_with(order)
+            cancelled_mock.assert_not_called()
+
+
+async def test_order_notification_callback_ignores_own_cancel():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        mode = producer.trading_mode
+        producer.own_cancelled_order_ids.add("order-1")
+        order = _make_order_notification(trading_enums.OrderStatus.CANCELED.value)
+        with mock.patch.object(
+            producer, "order_cancelled_callback", mock.AsyncMock()
+        ) as cancelled_mock:
+            await mode._order_notification_callback(
+                "safetrade", exchange_manager.id, "BTC", symbol, order, "state_transition", True
+            )
+            cancelled_mock.assert_not_called()
+            # consumed: no longer tracked once observed
+            assert "order-1" not in producer.own_cancelled_order_ids
+
+
+async def test_order_notification_callback_reacts_to_external_cancel():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        mode = producer.trading_mode
+        assert "order-1" not in producer.own_cancelled_order_ids
+        order = _make_order_notification(trading_enums.OrderStatus.CANCELED.value)
+        with mock.patch.object(
+            producer, "order_cancelled_callback", mock.AsyncMock()
+        ) as cancelled_mock:
+            await mode._order_notification_callback(
+                "safetrade", exchange_manager.id, "BTC", symbol, order, "state_transition", False
+            )
+            cancelled_mock.assert_awaited_once_with(order)
+
+
+async def test_order_notification_callback_ignores_non_limit_orders():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        mode = producer.trading_mode
+        order = _make_order_notification(
+            trading_enums.OrderStatus.FILLED.value, order_type=trading_enums.TradeOrderType.MARKET.value
+        )
+        with mock.patch.object(
+            producer, "order_filled_callback", mock.AsyncMock()
+        ) as filled_mock:
+            await mode._order_notification_callback(
+                "safetrade", exchange_manager.id, "BTC", symbol, order, "state_transition", True
+            )
+            filled_mock.assert_not_called()
+
+
+async def test_cancel_order_action_tracks_own_cancelled_order_id():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        price = decimal.Decimal(1000)
+        with mock.patch.object(
+            producer, "_get_reference_price", mock.AsyncMock(return_value=price)
+        ), mock.patch.object(
+            producer, "_get_daily_volume", mock.Mock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
+        ):
+            assert await producer._handle_market_making_orders(price, SYMBOL_MARKET, "ref_price", False) is True
+            for _ in range(20):
+                await asyncio_tools.wait_asyncio_next_cycle()
+
+        open_orders = exchange_manager.exchange_personal_data.orders_manager.get_open_orders(symbol)
+        assert open_orders
+        target_order = open_orders[0]
+        with mock.patch.object(
+            producer.trading_mode, "cancel_order", mock.AsyncMock()
+        ):
+            await consumer._process_action(
+                market_making_trading.CancelOrderAction(target_order), price, SYMBOL_MARKET, {}, [], []
+            )
+        assert target_order.order_id in producer.own_cancelled_order_ids
+
+
+def _make_filled_order_notification(side, order_id="order-1", filled="1"):
+    return {
+        trading_enums.ExchangeConstantsOrderColumns.ID.value: order_id,
+        trading_enums.ExchangeConstantsOrderColumns.TYPE.value: trading_enums.TradeOrderType.LIMIT.value,
+        trading_enums.ExchangeConstantsOrderColumns.STATUS.value: trading_enums.OrderStatus.FILLED.value,
+        trading_enums.ExchangeConstantsOrderColumns.SIDE.value: side,
+        trading_enums.ExchangeConstantsOrderColumns.FILLED.value: filled,
+    }
+
+
+async def test_allocate_entry_ids_for_sell_single_entry():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        producer.register_buy_fill_for_pnl_matching("buy-1", decimal.Decimal("2"))
+        # partial consumption: leftover stays in the FIFO queue
+        consumed = producer.allocate_entry_ids_for_sell(decimal.Decimal("1"))
+        assert consumed == [("buy-1", decimal.Decimal("1"))]
+        assert list(producer._unmatched_buy_entries) == [("buy-1", decimal.Decimal("1"))]
+        # fully consume the remainder
+        consumed = producer.allocate_entry_ids_for_sell(decimal.Decimal("1"))
+        assert consumed == [("buy-1", decimal.Decimal("1"))]
+        assert list(producer._unmatched_buy_entries) == []
+
+
+async def test_allocate_entry_ids_for_sell_spans_multiple_entries():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        producer.register_own_buy_order("buy-2")
+        producer.register_buy_fill_for_pnl_matching("buy-1", decimal.Decimal("1"))
+        producer.register_buy_fill_for_pnl_matching("buy-2", decimal.Decimal("1"))
+        consumed = producer.allocate_entry_ids_for_sell(decimal.Decimal("1.5"))
+        assert consumed == [("buy-1", decimal.Decimal("1")), ("buy-2", decimal.Decimal("0.5"))]
+        assert list(producer._unmatched_buy_entries) == [("buy-2", decimal.Decimal("0.5"))]
+
+
+async def test_allocate_entry_ids_for_sell_empty_queue():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        assert producer.allocate_entry_ids_for_sell(decimal.Decimal("1")) == []
+
+
+async def test_allocate_entry_ids_for_sell_more_than_available():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        producer.register_buy_fill_for_pnl_matching("buy-1", decimal.Decimal("1"))
+        # only a partial allocation is returned when demand exceeds unmatched supply
+        consumed = producer.allocate_entry_ids_for_sell(decimal.Decimal("5"))
+        assert consumed == [("buy-1", decimal.Decimal("1"))]
+        assert list(producer._unmatched_buy_entries) == []
+
+
+async def test_register_buy_fill_for_pnl_matching_ignores_zero():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        producer.register_buy_fill_for_pnl_matching("buy-1", decimal.Decimal("0"))
+        assert list(producer._unmatched_buy_entries) == []
+
+
+async def test_register_buy_fill_for_pnl_matching_ignores_non_own_order():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        # never registered via register_own_buy_order: e.g. an order manually placed on the same
+        # account rather than created by this bot's own trading logic
+        producer.register_buy_fill_for_pnl_matching("not-ours", decimal.Decimal("1.5"))
+        assert list(producer._unmatched_buy_entries) == []
+
+
+async def test_rollback_pending_sell_entry_allocation():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        allocations = [("buy-1", decimal.Decimal("1")), ("buy-2", decimal.Decimal("0.5"))]
+        producer.record_pending_sell_entry_allocation("sell-1", allocations)
+        assert producer._pending_sell_entry_allocations["sell-1"] == allocations
+        producer.rollback_pending_sell_entry_allocation("sell-1")
+        assert "sell-1" not in producer._pending_sell_entry_allocations
+        # order preserved (oldest first) when restored to the front of the FIFO queue
+        assert list(producer._unmatched_buy_entries) == allocations
+
+        # no-op when there is nothing pending for this order id
+        producer.rollback_pending_sell_entry_allocation("unknown-sell")
+        assert list(producer._unmatched_buy_entries) == allocations
+
+
+async def test_order_filled_callback_buy_registers_fifo_entry():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        with mock.patch.object(producer, "_ensure_market_making_orders", mock.AsyncMock()):
+            order = _make_filled_order_notification(
+                trading_enums.TradeOrderSide.BUY.value, order_id="buy-1", filled="1.5"
+            )
+            await producer.order_filled_callback(order)
+        assert list(producer._unmatched_buy_entries) == [("buy-1", decimal.Decimal("1.5"))]
+
+
+async def test_order_filled_callback_buy_ignores_duplicate_fill_notification():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        with mock.patch.object(producer, "_ensure_market_making_orders", mock.AsyncMock()):
+            order = _make_filled_order_notification(
+                trading_enums.TradeOrderSide.BUY.value, order_id="buy-1", filled="1.5"
+            )
+            # the same FILLED notification can be delivered more than once for the same order:
+            # must not double-count the buy quantity in the FIFO queue
+            await producer.order_filled_callback(order)
+            await producer.order_filled_callback(order)
+        assert list(producer._unmatched_buy_entries) == [("buy-1", decimal.Decimal("1.5"))]
+
+
+async def test_order_filled_callback_ignores_non_own_buy_fills():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        with mock.patch.object(producer, "_ensure_market_making_orders", mock.AsyncMock()):
+            order = _make_filled_order_notification(
+                trading_enums.TradeOrderSide.BUY.value, order_id="not-ours", filled="1.5"
+            )
+            # this order was never registered via register_own_buy_order (e.g. placed manually on the
+            # same account): it must not be treated as this bot's own cost-basis inventory
+            await producer.order_filled_callback(order)
+        assert list(producer._unmatched_buy_entries) == []
+
+
+async def test_order_filled_callback_sell_clears_pending_allocation_without_requeue():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.record_pending_sell_entry_allocation("sell-1", [("buy-1", decimal.Decimal("1"))])
+        with mock.patch.object(producer, "_ensure_market_making_orders", mock.AsyncMock()):
+            order = _make_filled_order_notification(
+                trading_enums.TradeOrderSide.SELL.value, order_id="sell-1", filled="1"
+            )
+            await producer.order_filled_callback(order)
+        # the tag is now permanently on the order/trade: nothing left to track or requeue
+        assert "sell-1" not in producer._pending_sell_entry_allocations
+        assert list(producer._unmatched_buy_entries) == []
+
+
+async def test_order_notification_callback_cancel_rolls_back_pending_allocation():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        mode = producer.trading_mode
+        producer.record_pending_sell_entry_allocation("order-1", [("buy-1", decimal.Decimal("1"))])
+        order = _make_order_notification(trading_enums.OrderStatus.CANCELED.value, order_id="order-1")
+        with mock.patch.object(producer, "order_cancelled_callback", mock.AsyncMock()):
+            await mode._order_notification_callback(
+                "safetrade", exchange_manager.id, "BTC", symbol, order, "state_transition", False
+            )
+        assert "order-1" not in producer._pending_sell_entry_allocations
+        assert list(producer._unmatched_buy_entries) == [("buy-1", decimal.Decimal("1"))]
+
+
+async def test_consumer_create_order_tags_sell_with_fifo_entry():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        producer.register_buy_fill_for_pnl_matching("buy-1", decimal.Decimal("2"))
+        order_data = market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.SELL,
+            quantity=decimal.Decimal("1"),
+            price=decimal.Decimal("1000"),
+            symbol=symbol,
+        )
+        created_orders = await consumer.create_order(order_data, decimal.Decimal("1000"), SYMBOL_MARKET)
+        assert len(created_orders) == 1
+        created_order = created_orders[0]
+        assert created_order.associated_entry_ids == ["buy-1"]
+        # only 1 of the 2 unmatched BTC was consumed: the remainder stays queued
+        assert list(producer._unmatched_buy_entries) == [("buy-1", decimal.Decimal("1"))]
+        assert producer._pending_sell_entry_allocations[created_order.order_id] == [
+            ("buy-1", decimal.Decimal("1"))
+        ]
+
+
+async def test_consumer_create_order_sell_untagged_when_no_unmatched_buys():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        order_data = market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.SELL,
+            quantity=decimal.Decimal("1"),
+            price=decimal.Decimal("1000"),
+            symbol=symbol,
+        )
+        created_orders = await consumer.create_order(order_data, decimal.Decimal("1000"), SYMBOL_MARKET)
+        assert len(created_orders) == 1
+        created_order = created_orders[0]
+        assert not created_order.associated_entry_ids
+        assert created_order.order_id not in producer._pending_sell_entry_allocations
+
+
+async def test_consumer_create_order_buy_does_not_touch_fifo_state():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        producer.register_buy_fill_for_pnl_matching("buy-1", decimal.Decimal("2"))
+        order_data = market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.BUY,
+            quantity=decimal.Decimal("1"),
+            price=decimal.Decimal("1000"),
+            symbol=symbol,
+        )
+        created_orders = await consumer.create_order(order_data, decimal.Decimal("1000"), SYMBOL_MARKET)
+        assert len(created_orders) == 1
+        assert not created_orders[0].associated_entry_ids
+        # untouched: buys never consume or get tagged with FIFO entries
+        assert list(producer._unmatched_buy_entries) == [("buy-1", decimal.Decimal("2"))]
+
+
+async def test_consumer_create_order_registers_own_buy_order():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        order_data = market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.BUY,
+            quantity=decimal.Decimal("1"),
+            price=decimal.Decimal("1000"),
+            symbol=symbol,
+        )
+        created_orders = await consumer.create_order(order_data, decimal.Decimal("1000"), SYMBOL_MARKET)
+        assert len(created_orders) == 1
+        # the newly created buy order is now trackable as a future PnL-matching entry once it fills
+        assert created_orders[0].order_id in producer._own_buy_order_ids
