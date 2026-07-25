@@ -353,4 +353,13 @@ try {
 } catch (error){
     // nothing to do, registerGraphUpdateCallback doesn't exist
 }
+try {
+    if(registerNewOrderDataCallback !== undefined){
+        // reload every time (unlike refreshTables, which only reloads once): keeps orders/trades/
+        // positions tables live-updated on every order fill/cancel/create, not just on first load
+        registerNewOrderDataCallback(debouncedReloadDisplay);
+    }
+} catch (error){
+    // nothing to do, registerNewOrderDataCallback doesn't exist
+}
 });
