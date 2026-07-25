@@ -21,6 +21,7 @@ import hashlib
 import binascii
 
 import octobot_commons.enums as commons_enums
+import octobot_commons.constants as commons_constants
 import octobot_trading.enums as trading_enums
 import octobot_trading.exchanges as exchanges
 import octobot_trading.exchanges.connectors.ccxt.enums as ccxt_enums
@@ -320,6 +321,10 @@ class SafetradeClient:
         if symbol in self.markets:
             return self.markets[symbol]
         raise KeyError(f"Unknown symbol: {symbol}")
+
+    def ob_get_fixed_market_status(self, symbol: str) -> dict:
+        # self.markets entries are already fully shaped (precision, limits, ...) by _parse_market
+        return self.markets.get(symbol, {})
 
     def describe(self) -> dict:
         return {'id': self.id, 'name': self.name, 'timeframes': self.timeframes, 'has': self.has}
@@ -927,6 +932,16 @@ class SafetradeClient:
             return
 
         parsed = self._parse_order(order_data)
+        # REST responses go through CCXTAdapter.fix_order(), which moves the exchange-native id
+        # out of 'id' (reserved for OctoBot's own order_id) into 'exchange_id' before core ever sees
+        # it. This WS push bypasses that adapter layer, so do the same remap here: otherwise core's
+        # Order.update() mistakes this exchange-native id for our own order_id, overwrites the
+        # locally tracked order's order_id with it, and subsequent lookups by exchange_order_id fail
+        # and spawn a duplicate Order/Trade for the same real fill.
+        if trading_enums.ExchangeConstantsOrderColumns.ID.value in parsed:
+            parsed[trading_enums.ExchangeConstantsOrderColumns.EXCHANGE_ID.value] = parsed.pop(
+                trading_enums.ExchangeConstantsOrderColumns.ID.value, None
+            )
         _log.info(
             f"[Safetrade] Private WS: order {exchange_id} → {parsed.get('status')} "
             f"({parsed.get('symbol')}, filled={parsed.get('filled')})"
@@ -1110,6 +1125,16 @@ class safetrade(exchanges.RestExchange):
 
     def is_authenticated_request(self, url: str, method: str, headers: dict, body) -> bool:
         return bool(headers and 'X-Auth-Apikey' in headers)
+
+    @classmethod
+    def requires_authentication(
+        cls, tentacle_config, tentacles_setup_config, exchange_config_by_exchange,
+        exchange_manager=None, ccxt_rest_exchange_id=None,
+    ) -> bool:
+        # Safetrade is not a ccxt exchange: skip the default implementation's bare ccxt client probe
+        # (there is no ccxt.async_support.safetrade to introspect). SafetradeClient decides
+        # authentication per-request instead of at the connector level.
+        return (tentacle_config or {}).get(commons_constants.CONFIG_FORCE_AUTHENTICATION, False)
 
 
 class SafetradeCCXTAdapter(exchanges.CCXTAdapter):
