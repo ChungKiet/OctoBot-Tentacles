@@ -300,11 +300,11 @@ def test_get_order_volumes_increasing(distribution):
     # Last order (farthest from reference) should be smallest
     assert len(volumes) == len(order_prices)
     assert all(vol > decimal.Decimal("0") for vol in volumes)
-    
-    # Check that the first orders are smaller than the later ones
+
+    # Check that the first orders are larger than the later ones (opposite of DECREASING)
     for i in range(len(volumes) - 1):
-        assert volumes[i] < volumes[i + 1], \
-            f"INCREASING direction: volume at index {i} ({volumes[i]}) should be less than at index {i+1} ({volumes[i+1]})"
+        assert volumes[i] > volumes[i + 1], \
+            f"INCREASING direction: volume at index {i} ({volumes[i]}) should be greater than at index {i+1} ({volumes[i+1]})"
     
     # Verify total volume matches (allowing for small rounding errors, but never exceeds)
     total = sum(volumes)
@@ -357,3 +357,70 @@ def test_get_order_volumes_random(distribution):
     for vol in volumes:
         assert min_expected <= vol <= max_expected, \
             f"Volume {vol} should be between {min_expected} and {max_expected}"
+
+
+def test_compute_distribution_book_shape_wired_end_to_end():
+    price = decimal.Decimal("50000.12")
+    daily_base_volume = decimal.Decimal("10.1111111111111111111111111")
+    daily_quote_volume = decimal.Decimal("450000.22222222222222222222222")
+
+    decreasing_distribution = order_book_distribution.OrderBookDistribution(
+        BIDS_COUNT, ASKS_COUNT, MIN_SPREAD, MAX_SPREAD, direction=order_book_distribution.DECREASING,
+    )
+    decreasing_distribution.compute_distribution(price, daily_base_volume, daily_quote_volume, SYMBOL_MARKET)
+    # DECREASING (default, multiplier 1): ask amounts (no price-conversion involved on this side) grow as
+    # they move away from the reference price
+    decreasing_ask_amounts = [o.amount for o in decreasing_distribution.asks]
+    assert decreasing_ask_amounts == sorted(decreasing_ask_amounts)
+
+    increasing_distribution = order_book_distribution.OrderBookDistribution(
+        BIDS_COUNT, ASKS_COUNT, MIN_SPREAD, MAX_SPREAD, direction=order_book_distribution.INCREASING,
+    )
+    increasing_distribution.compute_distribution(price, daily_base_volume, daily_quote_volume, SYMBOL_MARKET)
+    # INCREASING: ask amounts shrink as they move away from the reference price (opposite of DECREASING)
+    increasing_ask_amounts = [o.amount for o in increasing_distribution.asks]
+    assert increasing_ask_amounts == sorted(increasing_ask_amounts, reverse=True)
+    assert increasing_ask_amounts != decreasing_ask_amounts
+    # same prices regardless of shape
+    assert (
+        [o.price for o in increasing_distribution.asks] == [o.price for o in decreasing_distribution.asks]
+    )
+    # bid side (quote amount converted to base at each order's own price) is also affected by the shape change
+    assert (
+        [o.amount for o in increasing_distribution.bids] != [o.amount for o in decreasing_distribution.bids]
+    )
+
+
+def test_compute_distribution_with_total_liquidity_quote_amount():
+    price = decimal.Decimal("50000")
+    total_liquidity_quote_amount = decimal.Decimal("1000")
+    distribution = order_book_distribution.OrderBookDistribution(
+        BIDS_COUNT, ASKS_COUNT, MIN_SPREAD, MAX_SPREAD,
+        total_liquidity_quote_amount=total_liquidity_quote_amount,
+    )
+    distribution.compute_distribution(
+        price, decimal.Decimal("10"), decimal.Decimal("450000"), SYMBOL_MARKET
+    )
+    assert len(distribution.bids) == BIDS_COUNT
+    assert len(distribution.asks) == ASKS_COUNT
+    # total bid quote volume should match the configured total liquidity amount
+    total_bid_quote_volume = sum(o.amount * o.price for o in distribution.bids)
+    assert total_liquidity_quote_amount * decimal.Decimal("0.99") <= total_bid_quote_volume <= total_liquidity_quote_amount
+    # ask side is mirrored in quote value at the reference price
+    total_ask_quote_volume = sum(o.amount * price for o in distribution.asks)
+    assert total_liquidity_quote_amount * decimal.Decimal("0.99") <= total_ask_quote_volume <= total_liquidity_quote_amount
+
+
+def test_total_liquidity_quote_amount_ignored_when_order_quote_amount_set():
+    price = decimal.Decimal("50000")
+    distribution = order_book_distribution.OrderBookDistribution(
+        BIDS_COUNT, ASKS_COUNT, MIN_SPREAD, MAX_SPREAD,
+        order_quote_amount=decimal.Decimal("100"),
+        total_liquidity_quote_amount=decimal.Decimal("999999"),
+    )
+    distribution.compute_distribution(
+        price, decimal.Decimal("10"), decimal.Decimal("450000"), SYMBOL_MARKET
+    )
+    # order_quote_amount takes priority: each bid is worth ~100 quote, not derived from total_liquidity_quote_amount
+    for order in distribution.bids:
+        assert round(order.amount * order.price, 0) == decimal.Decimal("100")

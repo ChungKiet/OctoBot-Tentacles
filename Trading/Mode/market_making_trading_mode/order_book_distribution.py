@@ -31,12 +31,15 @@ ALLOWED_MIN_SPREAD_RATIO = decimal.Decimal("0.1")
 ALLOWED_MAX_SPREAD_RATIO = decimal.Decimal("0.1")
 TARGET_CUMULATED_VOLUME_PERCENT: decimal.Decimal = decimal.Decimal(3)
 DAILY_TRADING_VOLUME_PERCENT: decimal.Decimal = decimal.Decimal(2)
-MAX_HANDLED_BIDS_ORDERS = 5
-MAX_HANDLED_ASKS_ORDERS = 5
+MAX_HANDLED_BIDS_ORDERS = 20
+MAX_HANDLED_ASKS_ORDERS = 20
 
 INCREASING = "increasing_towards_current_price"
 DECREASING = "decreasing_towards_current_price"
 RANDOM = "random"
+# applied to INCREASING only: DECREASING's default multiplier of 1 is kept as-is for backwards compatibility
+# (with multiplier 1, _get_order_volumes' DECREASING and INCREASING branches are otherwise indistinguishable)
+INCREASING_SHAPE_MULTIPLIER = decimal.Decimal("1.5")
 
 # allow up to 10 decimals to avoid floating point precision issues due to percent ratios
 _MAX_PRECISION = decimal.Decimal("1.0000000000")
@@ -92,12 +95,19 @@ class OrderBookDistribution:
         min_spread: decimal.Decimal,
         max_spread: decimal.Decimal,
         order_quote_amount: typing.Optional[decimal.Decimal] = None,
+        total_liquidity_quote_amount: typing.Optional[decimal.Decimal] = None,
+        direction: typing.Union[DECREASING, INCREASING, RANDOM] = DECREASING,
     ):
         self.min_spread: decimal.Decimal = min_spread
         self.max_spread: decimal.Decimal = max_spread
         self.bids_count: int = bids_count
         self.asks_count: int = asks_count
         self.order_quote_amount: typing.Optional[decimal.Decimal] = order_quote_amount
+        self.total_liquidity_quote_amount: typing.Optional[decimal.Decimal] = total_liquidity_quote_amount
+        self.direction: typing.Union[DECREASING, INCREASING, RANDOM] = direction
+        self.shape_multiplier: decimal.Decimal = (
+            INCREASING_SHAPE_MULTIPLIER if direction == INCREASING else trading_constants.ONE
+        )
 
         self.bids: list[BookOrderData] = []
         self.asks: list[BookOrderData] = []
@@ -277,7 +287,10 @@ class OrderBookDistribution:
             max(closer_to_further_real_orders[0].amount, closer_to_further_real_orders[-1].amount)
         )
         ideal_prices = self._get_order_prices(decimal.Decimal(0), trading_constants.ONE_HUNDRED, ideal_orders_count)
-        raw_ideal_amounts = self._get_order_volumes(side, trading_constants.ONE_HUNDRED, ideal_prices)
+        raw_ideal_amounts = self._get_order_volumes(
+            side, trading_constants.ONE_HUNDRED, ideal_prices,
+            multiplier=self.shape_multiplier, direction=self.direction
+        )
         min_ideal_amount, max_ideal_amount = min(raw_ideal_amounts), max(raw_ideal_amounts)
         if max_amount == trading_constants.ZERO or max_ideal_amount == trading_constants.ZERO:
             # impossible to compute distance
@@ -402,7 +415,9 @@ class OrderBookDistribution:
                 side, reference_price, reference_volume, order_prices, available_funds, False
             )
             # order volumes are sorted from the inside out of the order book (closest to the price first)
-            order_volumes = self._get_order_volumes(side, total_volume, order_prices)
+            order_volumes = self._get_order_volumes(
+                side, total_volume, order_prices, multiplier=self.shape_multiplier, direction=self.direction
+            )
             if side is trading_enums.TradeOrderSide.BUY:
                 # convert quote volume into base
                 order_volumes = [
@@ -706,7 +721,7 @@ class OrderBookDistribution:
             total_increments = sum(i for i in range(orders_count))
             base_vol = (total_volume - (total_increments * increment)) / decimal_orders_count
 
-            iterator = range(orders_count) if DECREASING else range(orders_count - 1, 0, -1)
+            iterator = range(orders_count) if direction == DECREASING else range(orders_count - 1, -1, -1)
             # DECREASING : order are smaller when closer to the reference price
             # INCREASING : order are larger when closer to the reference price
             order_volumes = [
@@ -763,6 +778,13 @@ class OrderBookDistribution:
             if side == trading_enums.TradeOrderSide.BUY:
                 return self.order_quote_amount * orders_count
             return (self.order_quote_amount / reference_price * orders_count) if reference_price else trading_constants.ZERO
+        if self.total_liquidity_quote_amount is not None:
+            # total $ liquidity budget to spread across this side's orders (shaped by self.direction)
+            if side == trading_enums.TradeOrderSide.BUY:
+                return self.total_liquidity_quote_amount
+            return (
+                self.total_liquidity_quote_amount / reference_price
+            ) if reference_price else trading_constants.ZERO
         # ideal volume contains daily_trading_volume_percent of daily_volume
         # within the first target_cumulated_volume_percent of the order book
         target_before_threshold_volume = (

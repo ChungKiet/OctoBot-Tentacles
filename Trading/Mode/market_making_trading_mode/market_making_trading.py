@@ -35,6 +35,7 @@ import octobot_trading.personal_data as trading_personal_data
 import octobot_trading.exchanges as trading_exchanges
 import tentacles.Trading.Mode.market_making_trading_mode.order_book_distribution as order_book_distribution
 import tentacles.Trading.Mode.market_making_trading_mode.reference_price as reference_price_import
+import tentacles.Automation.trigger_events.volatility_threshold_event.volatility_threshold as volatility_threshold
 
 
 @dataclasses.dataclass
@@ -106,6 +107,13 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
     REFERENCE_EXCHANGE = "reference_exchange"
     MIN_REFRESH_INTERVAL = "min_refresh_interval_seconds"
     ORDER_QUOTE_AMOUNT = "order_quote_amount"
+    TOTAL_LIQUIDITY_QUOTE_AMOUNT = "total_liquidity_quote_amount"
+    BOOK_SHAPE = "book_shape"
+    MAX_BASE_BUDGET = "max_base_budget"
+    MAX_QUOTE_BUDGET = "max_quote_budget"
+    MAX_VOLATILITY_PERCENT = "max_volatility_percent"
+    VOLATILITY_PERIOD_MINUTES = "volatility_period_minutes"
+    VOLATILITY_SPREAD_MULTIPLIER = "volatility_spread_multiplier"
     LOCAL_EXCHANGE_PRICE = "local"
 
     MIN_SPREAD_DESC = "Min spread %: Percentage of the current price to use as bid-ask spread."
@@ -123,8 +131,38 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
     )
     ORDER_QUOTE_AMOUNT_DESC = (
         "Order quote amount: Fixed size of each order in quote currency (e.g. 500 = 500 USDT per order). "
-        "When set, all orders on both sides will be exactly this size. "
-        "Set to 0 to use daily_volume_percent instead."
+        "When set, all orders on both sides will be exactly this size. Takes priority over total liquidity amount. "
+        "Set to 0 to use total liquidity amount or daily_volume_percent instead."
+    )
+    TOTAL_LIQUIDITY_QUOTE_AMOUNT_DESC = (
+        "Total liquidity amount: Total size, in quote currency, of all bid orders combined (mirrored on the ask "
+        "side at the reference price). Spread across orders according to the book shape. "
+        "Ignored when order quote amount is set. Set to 0 to use daily_volume_percent instead."
+    )
+    BOOK_SHAPE_DESC = (
+        f"Book shape: how order sizes are distributed across the book. \"{order_book_distribution.DECREASING}\": "
+        f"smaller orders closer to the current price. \"{order_book_distribution.INCREASING}\": larger orders "
+        f"closer to the current price. \"{order_book_distribution.RANDOM}\": randomized order sizes."
+    )
+    MAX_BASE_BUDGET_DESC = (
+        "Max base budget: Maximum amount of base currency this strategy is allowed to use. "
+        "Protects the rest of the portfolio. Set to 0 for no limit."
+    )
+    MAX_QUOTE_BUDGET_DESC = (
+        "Max quote budget: Maximum amount of quote currency this strategy is allowed to use. "
+        "Protects the rest of the portfolio. Set to 0 for no limit."
+    )
+    MAX_VOLATILITY_PERCENT_DESC = (
+        "Max volatility %: When the reference price moves further than this percentage from its recent average "
+        "within the volatility period, temporarily widen the spread to reduce adverse-selection risk. "
+        "Set to 0 to disable."
+    )
+    VOLATILITY_PERIOD_MINUTES_DESC = (
+        "Volatility period (minutes): rolling window used to compute the recent average price for the "
+        "volatility guard."
+    )
+    VOLATILITY_SPREAD_MULTIPLIER_DESC = (
+        "Volatility spread multiplier: factor applied to min/max spread while the volatility guard is triggered."
     )
 
     def init_user_inputs(self, inputs: dict) -> None:
@@ -165,6 +203,37 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
         self.UI.user_input(
             self.ORDER_QUOTE_AMOUNT, commons_enums.UserInputTypes.FLOAT, 100, inputs,
             min_val=0, title=self.ORDER_QUOTE_AMOUNT_DESC,
+        )
+        self.UI.user_input(
+            self.TOTAL_LIQUIDITY_QUOTE_AMOUNT, commons_enums.UserInputTypes.FLOAT, 0, inputs,
+            min_val=0, title=self.TOTAL_LIQUIDITY_QUOTE_AMOUNT_DESC,
+        )
+        self.UI.user_input(
+            self.BOOK_SHAPE, commons_enums.UserInputTypes.OPTIONS, order_book_distribution.DECREASING, inputs,
+            options=[
+                order_book_distribution.DECREASING, order_book_distribution.INCREASING, order_book_distribution.RANDOM
+            ],
+            title=self.BOOK_SHAPE_DESC,
+        )
+        self.UI.user_input(
+            self.MAX_BASE_BUDGET, commons_enums.UserInputTypes.FLOAT, 0, inputs,
+            min_val=0, title=self.MAX_BASE_BUDGET_DESC,
+        )
+        self.UI.user_input(
+            self.MAX_QUOTE_BUDGET, commons_enums.UserInputTypes.FLOAT, 0, inputs,
+            min_val=0, title=self.MAX_QUOTE_BUDGET_DESC,
+        )
+        self.UI.user_input(
+            self.MAX_VOLATILITY_PERCENT, commons_enums.UserInputTypes.FLOAT, 0, inputs,
+            min_val=0, title=self.MAX_VOLATILITY_PERCENT_DESC,
+        )
+        self.UI.user_input(
+            self.VOLATILITY_PERIOD_MINUTES, commons_enums.UserInputTypes.FLOAT, 60, inputs,
+            min_val=1, title=self.VOLATILITY_PERIOD_MINUTES_DESC,
+        )
+        self.UI.user_input(
+            self.VOLATILITY_SPREAD_MULTIPLIER, commons_enums.UserInputTypes.FLOAT, 2, inputs,
+            min_val=1, title=self.VOLATILITY_SPREAD_MULTIPLIER_DESC,
         )
 
     def get_current_state(self) -> (str, float):
@@ -257,28 +326,56 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
     async def _order_notification_callback(
         self, exchange, exchange_id, cryptocurrency, symbol, order, update_type, is_from_bot
     ):
-        if (
-            order[trading_enums.ExchangeConstantsOrderColumns.STATUS.value] == trading_enums.OrderStatus.FILLED.value
-            and order[trading_enums.ExchangeConstantsOrderColumns.TYPE.value] in (
-                trading_enums.TradeOrderType.LIMIT.value
-            )
-        ):
+        if order[trading_enums.ExchangeConstantsOrderColumns.TYPE.value] != trading_enums.TradeOrderType.LIMIT.value:
+            return
+        status = order[trading_enums.ExchangeConstantsOrderColumns.STATUS.value]
+        if status == trading_enums.OrderStatus.FILLED.value:
             await self.producers[0].order_filled_callback(order)
+        elif status == trading_enums.OrderStatus.CANCELED.value:
+            # is_from_bot only reflects whether this bot created the order, not who requested this
+            # cancel: our own rebalance-driven cancels are tracked explicitly in own_cancelled_order_ids
+            # since they're already followed by a replacement order in the same action plan
+            order_id = order[trading_enums.ExchangeConstantsOrderColumns.ID.value]
+            # this sell never filled: give back any tentatively-allocated buy entry ids to the FIFO
+            # queue (no-op for buys or untagged sells)
+            self.producers[0].rollback_pending_sell_entry_allocation(order_id)
+            own_cancelled_ids = self.producers[0].own_cancelled_order_ids
+            if order_id in own_cancelled_ids:
+                own_cancelled_ids.discard(order_id)
+            else:
+                await self.producers[0].order_cancelled_callback(order)
 
     def set_default_config(self):
         raise RuntimeError(f"Impossible to start {self.get_name()} without a valid configuration file.")
 
     @classmethod
-    def get_order_book_distribution(cls, pair_config: dict) -> order_book_distribution.OrderBookDistribution:
+    def get_order_book_distribution(
+        cls, pair_config: dict, spread_multiplier: decimal.Decimal = trading_constants.ONE
+    ) -> order_book_distribution.OrderBookDistribution:
         try:
-            min_spread = decimal.Decimal(str(pair_config[cls.MIN_SPREAD] / 100))
-            max_spread = decimal.Decimal(str(pair_config[cls.MAX_SPREAD] / 100))
+            min_spread = decimal.Decimal(str(pair_config[cls.MIN_SPREAD] / 100)) * spread_multiplier
+            max_spread = decimal.Decimal(str(pair_config[cls.MAX_SPREAD] / 100)) * spread_multiplier
+            if spread_multiplier > trading_constants.ONE:
+                # keep min_spread within the range allowed by validate_config() even when widened
+                allowed_min_spread = (
+                    decimal.Decimal("2") * order_book_distribution.TARGET_CUMULATED_VOLUME_PERCENT
+                    / trading_constants.ONE_HUNDRED
+                )
+                min_spread = min(min_spread, allowed_min_spread)
             bids_count = int(pair_config[cls.BIDS_COUNT])
             asks_count = int(pair_config[cls.ASKS_COUNT])
             raw_quote_amount = pair_config.get(cls.ORDER_QUOTE_AMOUNT, 100)
             order_quote_amount = decimal.Decimal(str(raw_quote_amount)) if raw_quote_amount else None
+            raw_total_liquidity_amount = pair_config.get(cls.TOTAL_LIQUIDITY_QUOTE_AMOUNT, 0)
+            total_liquidity_quote_amount = (
+                decimal.Decimal(str(raw_total_liquidity_amount)) if raw_total_liquidity_amount else None
+            )
+            direction = pair_config.get(cls.BOOK_SHAPE, order_book_distribution.DECREASING)
             return order_book_distribution.OrderBookDistribution(
-                bids_count, asks_count, min_spread, max_spread, order_quote_amount=order_quote_amount,
+                bids_count, asks_count, min_spread, max_spread,
+                order_quote_amount=order_quote_amount,
+                total_liquidity_quote_amount=total_liquidity_quote_amount,
+                direction=direction,
             )
         except TypeError as err:
             raise ValueError(f"Invalid config value: {err}") from err
@@ -386,12 +483,16 @@ class MarketMakingTradingModeConsumer(trading_modes.AbstractTradingModeConsumer)
             )
         elif isinstance(action, CancelOrderAction):
             if action.order.is_open():
+                own_cancelled_ids = self.trading_mode.producers[0].own_cancelled_order_ids
+                own_cancelled_ids.add(action.order.order_id)
                 try:
                     await self.trading_mode.cancel_order(action.order)
                     cancelled_orders.append(action.order.order_id)
                 except trading_errors.UnexpectedExchangeSideOrderStateError as err:
+                    own_cancelled_ids.discard(action.order.order_id)
                     self.logger.warning(f"Skipped order cancel: {err}, order: {str(action.order)}")
                 except trading_errors.OrderCancelError as err:
+                    own_cancelled_ids.discard(action.order.order_id)
                     self.logger.warning(
                         f"Error when cancelling order, considering order as closed. Error: {err}, "
                         f"order: {str(action.order)}"
@@ -458,7 +559,28 @@ class MarketMakingTradingModeConsumer(trading_modes.AbstractTradingModeConsumer)
                     )
                     # disable instant fill to avoid looping order fill in simulator
                     current_order.allow_instant_fill = False
+                    producer = self.trading_mode.producers[0]
+                    entry_allocations = []
+                    if selling:
+                        # tag this sell with the oldest unmatched buy fill(s) it covers (FIFO cost basis)
+                        # so PnL history can pair it: associated_entry_id must be set before the order
+                        # is submitted, it can't be added retroactively once the order exists on exchange
+                        entry_allocations = producer.allocate_entry_ids_for_sell(order_quantity)
+                        for entry_order_id, _ in entry_allocations:
+                            current_order.associate_to_entry(entry_order_id)
                     created_order = await self.trading_mode.create_order(current_order)
+                    if selling and entry_allocations:
+                        if created_order:
+                            producer.record_pending_sell_entry_allocation(
+                                current_order.order_id, entry_allocations
+                            )
+                        else:
+                            # order wasn't actually created: give the allocated buy quantity back
+                            producer.return_unmatched_buy_entries(entry_allocations)
+                    elif not selling and created_order:
+                        # remember this buy order was created by this bot, so its eventual fill can be
+                        # tracked as a PnL-matching entry (see register_buy_fill_for_pnl_matching)
+                        producer.register_own_buy_order(current_order.order_id)
             if not created_order:
                 self.logger.warning(
                     f"No order created for {order_data} (quantity: {quantity}): "
@@ -511,6 +633,11 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self.replace_whole_book_distance_threshold: float = 0.5
         self.min_refresh_interval_seconds: float = 0
         self._last_price_refresh_at: float = 0
+        self.max_base_budget: decimal.Decimal = trading_constants.ZERO
+        self.max_quote_budget: decimal.Decimal = trading_constants.ZERO
+        self.volatility_checker: typing.Optional[volatility_threshold.VolatilityThresholdChecker] = None
+        self.volatility_spread_multiplier: decimal.Decimal = trading_constants.ONE
+        self._last_volatility_guard_log_at: float = 0
 
         self.symbol_trading_config: dict = None
         self.healthy = False
@@ -521,6 +648,26 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self.last_target_buy_orders_count: int = 0
         self.last_target_sell_orders_count: int = 0
         self.subscribed_requirements_exchange_ids: set[str] = set()
+        # order_ids this producer's own action plans just cancelled: lets _order_notification_callback
+        # tell apart our own rebalance-driven cancels (already handled) from externally-triggered ones
+        self.own_cancelled_order_ids: set[str] = set()
+
+        # FIFO of unmatched buy fills not yet tagged onto a sell: [(buy_order_id, remaining_base_qty), ...]
+        # used to tag new sells with associated_entry_id so PnL history can pair them (see associate_to_entry
+        # calls in MarketMakingTradingModeConsumer.create_order). In-memory only: not persisted across restarts.
+        self._unmatched_buy_entries: collections.deque = collections.deque()
+        # sell_order_id -> [(buy_order_id, consumed_qty), ...] tentatively taken from the FIFO above;
+        # rolled back to the FIFO if the sell is cancelled or fails to be created before it fills
+        self._pending_sell_entry_allocations: dict[str, list] = {}
+        # buy_order_ids already pushed onto the FIFO above: the same FILLED notification for a given
+        # order can be delivered more than once (harmless for the idempotent order-refresh trigger this
+        # already causes, but would double-count the buy quantity here without this guard)
+        self._registered_buy_fill_order_ids: set[str] = set()
+        # buy order_ids this producer's own Consumer just created: register_buy_fill_for_pnl_matching
+        # only tracks fills of these as PnL-matching entries, since the order notification channel also
+        # reports fills of any other order on the same symbol/account (e.g. manually placed ones), which
+        # must not be treated as this bot's own cost-basis inventory
+        self._own_buy_order_ids: set[str] = set()
 
         try:
             self._load_symbol_trading_config()
@@ -550,6 +697,24 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self.min_refresh_interval_seconds = float(
             self.symbol_trading_config.get(self.trading_mode.MIN_REFRESH_INTERVAL, 0)
         )
+        self.max_base_budget = decimal.Decimal(str(
+            self.symbol_trading_config.get(self.trading_mode.MAX_BASE_BUDGET, 0) or 0
+        ))
+        self.max_quote_budget = decimal.Decimal(str(
+            self.symbol_trading_config.get(self.trading_mode.MAX_QUOTE_BUDGET, 0) or 0
+        ))
+        max_volatility_percent = decimal.Decimal(str(
+            self.symbol_trading_config.get(self.trading_mode.MAX_VOLATILITY_PERCENT, 0) or 0
+        ))
+        self.volatility_checker = volatility_threshold.VolatilityThresholdChecker(
+            symbol=self.symbol,
+            period_in_minutes=float(self.symbol_trading_config.get(self.trading_mode.VOLATILITY_PERIOD_MINUTES, 60)),
+            max_allowed_positive_percentage_change=max_volatility_percent,
+            max_allowed_negative_percentage_change=max_volatility_percent,
+        ) if max_volatility_percent > trading_constants.ZERO else None
+        self.volatility_spread_multiplier = decimal.Decimal(str(
+            self.symbol_trading_config.get(self.trading_mode.VOLATILITY_SPREAD_MULTIPLIER, 2) or 2
+        ))
         if len(self.exchange_manager.exchange_config.traded_symbols) > 1:
             error = (
                 f"Multiple trading pair is not supported on {self.trading_mode.get_name()}. "
@@ -813,9 +978,9 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             open_orders = self.get_market_making_orders()
 
         sorted_orders = self._sort_orders(open_orders)
-        available_base, available_quote = self._get_available_funds()
-        theoretically_available_base, theoretically_available_quote = (
-            self._get_all_theoretically_available_funds(open_orders)
+        available_base, available_quote = self._clamp_to_budget(*self._get_available_funds())
+        theoretically_available_base, theoretically_available_quote = self._clamp_to_budget(
+            *self._get_all_theoretically_available_funds(open_orders)
         )
         self.logger.debug(
             f"MM available {self.symbol} funds: {base}: {float(available_base)} {quote}: {float(available_quote)}"
@@ -829,8 +994,14 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
                 f"{[str(o) for o in outdated_orders]}"
             )
 
-        # get ideal distribution
-        ideal_distribution = self.order_book_distribution.compute_distribution(
+        # get ideal distribution: widen the spread when the volatility guard is triggered to reduce
+        # adverse-selection risk instead of fully pausing quoting
+        distribution_to_use = self.order_book_distribution
+        if self._is_volatility_guard_triggered(reference_price):
+            distribution_to_use = self.trading_mode.get_order_book_distribution(
+                self.symbol_trading_config, spread_multiplier=self.volatility_spread_multiplier
+            )
+        ideal_distribution = distribution_to_use.compute_distribution(
             reference_price,
             daily_base_volume, daily_quote_volume,
             symbol_market,
@@ -1262,7 +1433,10 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
                 return base_vol, quote_vol
         except Exception:
             pass
-        raw_quote_amount = self.symbol_trading_config.get(self.trading_mode.ORDER_QUOTE_AMOUNT, 0)
+        raw_quote_amount = (
+            self.symbol_trading_config.get(self.trading_mode.ORDER_QUOTE_AMOUNT, 0)
+            or self.symbol_trading_config.get(self.trading_mode.TOTAL_LIQUIDITY_QUOTE_AMOUNT, 0)
+        )
         if raw_quote_amount and reference_price:
             order_quote = decimal.Decimal(str(raw_quote_amount))
             bids_count = int(self.symbol_trading_config.get(self.trading_mode.BIDS_COUNT, 5))
@@ -1274,6 +1448,72 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             f"Missing volume for {self.symbol} on {self.exchange_manager.exchange_name}. "
             f"{reference_price=}"
         )
+
+    def _is_volatility_guard_triggered(self, reference_price: decimal.Decimal) -> bool:
+        if self.volatility_checker is None:
+            return False
+        is_triggered, reason = self.volatility_checker.on_new_price(reference_price)
+        if is_triggered:
+            current_time = self.exchange_manager.exchange.get_exchange_current_time()
+            current_minute_ts = current_time - current_time % (5 * common_constants.MINUTE_TO_SECONDS)
+            if self._last_volatility_guard_log_at < current_minute_ts:
+                # log warning at most once per 5 minutes to avoid spamming at each new price
+                self.logger.warning(
+                    f"{self.symbol} volatility guard triggered: {reason} Widening spread by "
+                    f"{float(self.volatility_spread_multiplier)}x until volatility subsides."
+                )
+                self._last_volatility_guard_log_at = current_minute_ts
+        return is_triggered
+
+    def allocate_entry_ids_for_sell(self, quantity: decimal.Decimal) -> list:
+        """
+        Pop up to `quantity` (base currency) worth of unmatched buy fills from the FIFO queue.
+        Returns [(buy_order_id, consumed_qty), ...] to tag the new sell order with via
+        Order.associate_to_entry(), so PnL history can pair this exit against its cost-basis entries.
+        Returns a partial (or empty) list when there isn't enough unmatched buy quantity available.
+        """
+        consumed = []
+        remaining = quantity
+        while remaining > trading_constants.ZERO and self._unmatched_buy_entries:
+            entry_order_id, entry_qty = self._unmatched_buy_entries.popleft()
+            take = min(entry_qty, remaining)
+            consumed.append((entry_order_id, take))
+            remaining -= take
+            leftover = entry_qty - take
+            if leftover > trading_constants.ZERO:
+                self._unmatched_buy_entries.appendleft((entry_order_id, leftover))
+        return consumed
+
+    def register_own_buy_order(self, order_id: str) -> None:
+        self._own_buy_order_ids.add(order_id)
+
+    def register_buy_fill_for_pnl_matching(self, order_id: str, filled_quantity: decimal.Decimal) -> None:
+        if order_id in self._registered_buy_fill_order_ids:
+            # the same FILLED notification can be delivered more than once: only register it once
+            return
+        if order_id not in self._own_buy_order_ids:
+            # not an order this bot created (e.g. manually placed on the same account): ignore it
+            return
+        self._own_buy_order_ids.discard(order_id)
+        if filled_quantity > trading_constants.ZERO:
+            self._unmatched_buy_entries.append((order_id, filled_quantity))
+            self._registered_buy_fill_order_ids.add(order_id)
+
+    def record_pending_sell_entry_allocation(self, sell_order_id: str, allocations: list) -> None:
+        if allocations:
+            self._pending_sell_entry_allocations[sell_order_id] = allocations
+
+    def return_unmatched_buy_entries(self, allocations: list) -> None:
+        if allocations:
+            self._unmatched_buy_entries.extendleft(reversed(allocations))
+
+    def rollback_pending_sell_entry_allocation(self, sell_order_id: str) -> None:
+        self.return_unmatched_buy_entries(self._pending_sell_entry_allocations.pop(sell_order_id, None))
+
+    def _clamp_to_budget(self, base: decimal.Decimal, quote: decimal.Decimal) -> (decimal.Decimal, decimal.Decimal):
+        clamped_base = min(base, self.max_base_budget) if self.max_base_budget > trading_constants.ZERO else base
+        clamped_quote = min(quote, self.max_quote_budget) if self.max_quote_budget > trading_constants.ZERO else quote
+        return clamped_base, clamped_quote
 
     def _get_available_funds(self) -> (decimal.Decimal, decimal.Decimal):
         base, quote = symbol_util.parse_symbol(self.symbol).base_and_quote()
@@ -1368,8 +1608,33 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             f"Triggering {self.symbol} [{self.exchange_manager.exchange_name}] order update an order got filled: "
             f"{order}"
         )
+        order_id = order[trading_enums.ExchangeConstantsOrderColumns.ID.value]
+        if order[trading_enums.ExchangeConstantsOrderColumns.SIDE.value] == trading_enums.TradeOrderSide.BUY.value:
+            # register_buy_fill_for_pnl_matching itself ignores order_ids this bot didn't create
+            # (e.g. manually placed orders on the same account): not gated here since the framework's
+            # is_from_bot flag isn't a reliable per-order "did our own strategy create this" signal
+            # (it defaults to True for any order update once the bot is running, regardless of origin)
+            self.register_buy_fill_for_pnl_matching(
+                order_id,
+                decimal.Decimal(str(order[trading_enums.ExchangeConstantsOrderColumns.FILLED.value]))
+            )
+        else:
+            # sell filled as intended: its associated_entry_id tag is already permanently on the
+            # order/trade now, nothing left to roll back if it were to be cancelled
+            self._pending_sell_entry_allocations.pop(order_id, None)
         await self._ensure_market_making_orders(
             f"filled {order[trading_enums.ExchangeConstantsOrderColumns.SIDE.value]} order",
+            fill_replace=True,
+        )
+
+    async def order_cancelled_callback(self, order: dict):
+        self.logger.info(
+            f"Triggering {self.symbol} [{self.exchange_manager.exchange_name}] order update: an order was "
+            f"canceled outside of this bot's own actions: {order}"
+        )
+        # same as fill_replace: only replace the missing order, don't trigger a full book rebalance
+        await self._ensure_market_making_orders(
+            f"externally canceled {order[trading_enums.ExchangeConstantsOrderColumns.SIDE.value]} order",
             fill_replace=True,
         )
 
