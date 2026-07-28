@@ -20,10 +20,11 @@ The strategy will use all available funds, up to a maximum of what is necessary 
 Note: The strategy does not create artificial volume by forcing market orders, it focuses on maintaining an optimized 
 order book.
 
-Realized profit and loss is tracked by matching each sell trade, once it is filled, against the oldest not-yet-matched
-buy fill(s) it covers (FIFO cost basis), scoped to this bot's own orders. Matching happens at the time a sell fills
-rather than when it was placed, so buys that fill after a sell order was created (for example when dollar-cost
-averaging into a position) are still matched correctly. This is what populates the Profit & Loss history.
+Realized profit and loss is tracked by matching each sell against the oldest not-yet-matched buy fill(s) it covers
+(FIFO cost basis), scoped to this bot's own orders. Each sell is tagged with whatever cost-basis entries are already
+available as soon as it is created, and topped up once it fills if more buys filled in the meantime (for example
+when dollar-cost averaging into a position), so matching stays correct regardless of ordering. Tagging as early as
+possible also lets this matching survive a bot restart. This is what populates the Profit & Loss history.
 
 ### Configuration
 - Bids and asks counts define how many orders should be maintained within the book (up to 20 per side)
