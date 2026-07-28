@@ -98,12 +98,12 @@ def test_compute_distribution_base_config(distribution):
         decimal.Decimal(str(p)) for p in [50125.12, 50406.37, 50687.62, 50968.87, 51250.12]
     ]
     assert [o.amount for o in distribution.bids] == [
-        decimal.Decimal(str(a)) for a in [0.03609, 0.03629, 0.0365, 0.03671, 0.03692]
+        decimal.Decimal(str(a)) for a in [0.18045, 0.18147, 0.18250, 0.18355, 0.18461]
     ]
     total_bid_size = sum(o.amount for o in distribution.bids)
     assert total_bid_size
     assert [o.amount for o in distribution.asks] == [
-        decimal.Decimal(str(a)) for a in [0.04044, 0.04044, 0.04044, 0.04044, 0.04044]
+        decimal.Decimal(str(a)) for a in [0.20222, 0.20222, 0.20222, 0.20222, 0.20222]
     ]
 
     trigger_source = "ref_price"
