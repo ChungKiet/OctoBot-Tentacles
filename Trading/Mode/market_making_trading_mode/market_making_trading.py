@@ -583,20 +583,31 @@ class MarketMakingTradingModeConsumer(trading_modes.AbstractTradingModeConsumer)
                     )
                     # disable instant fill to avoid looping order fill in simulator
                     current_order.allow_instant_fill = False
+                    producer = self.trading_mode.producers[0]
+                    # tag with whatever FIFO entries are already available now: Order.associated_entry_ids
+                    # is copied onto its Trade at trade-creation time (before that Trade is persisted), so
+                    # tagging here (rather than only post-hoc once the trade is recorded) survives a bot
+                    # restart. Any buys that fill later (e.g. DCA'd into) are topped up at trade time by
+                    # tag_sell_trade_with_fifo_entry instead, since they can't be known yet here.
+                    entry_allocations = (
+                        producer.allocate_entry_ids_for_sell(order_quantity) if selling else []
+                    )
+                    for entry_order_id, _ in entry_allocations:
+                        current_order.associate_to_entry(entry_order_id)
                     created_order = await self.trading_mode.create_order(current_order)
                     if created_order:
                         # remember this order was created by this bot, so its eventual fill/trade can be
                         # tracked for PnL matching (see register_buy_fill_for_pnl_matching /
-                        # tag_sell_trade_with_fifo_entry). FIFO cost-basis matching for sells happens once
-                        # the trade is actually recorded (_trade_notification_callback), not here at
-                        # creation time: that lets a sell match against buys that fill after it was
-                        # created but before it does, instead of only whatever existed at creation time.
-                        producer = self.trading_mode.producers[0]
+                        # tag_sell_trade_with_fifo_entry).
                         if selling:
                             producer.register_own_sell_order(current_order.order_id)
+                            producer.record_sell_creation_allocation(current_order.order_id, entry_allocations)
                         else:
                             producer.register_own_buy_order(current_order.order_id)
                         await producer.save_pnl_matching_state()
+                    elif entry_allocations:
+                        # order was never actually created: give the tentatively allocated FIFO entries back
+                        producer.return_unmatched_buy_entries(entry_allocations)
             if not created_order:
                 self.logger.warning(
                     f"No order created for {order_data} (quantity: {quantity}): "
@@ -686,6 +697,15 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         # processed) or on cancel (forget_own_order); otherwise these would grow unbounded over bot uptime.
         self._own_buy_order_ids: set[str] = set()
         self._own_sell_order_ids: set[str] = set()
+        # sell_order_id -> [(buy_order_id, consumed_qty), ...] already tagged directly onto the sell
+        # Order at creation time (via Order.associate_to_entry), using whatever was in the FIFO then.
+        # Order.associated_entry_ids is copied onto its Trade at trade-creation time, which happens
+        # before the Trade gets broadcast/persisted: unlike tagging the Trade post-hoc (too late to
+        # ever be persisted, see tag_sell_trade_with_fifo_entry), this survives a bot restart. Tracked
+        # here so tag_sell_trade_with_fifo_entry only tops up any additional quantity filled beyond
+        # what was already known at creation (e.g. DCA: more buys filled after this sell was created),
+        # and so a cancelled-before-fill sell can return its share to the FIFO (see forget_own_order).
+        self._sell_creation_allocations: dict[str, list] = {}
 
         try:
             self._load_symbol_trading_config()
@@ -825,6 +845,8 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         #   - on initialization
         #   - when price moves beyond spread
         #   - when orders are filled
+        if self.reconcile_missed_fills():
+            await self.save_pnl_matching_state()
         _, _, _, current_price, symbol_market = await trading_personal_data.get_pre_order_data(
             self.exchange_manager,
             symbol=self.symbol,
@@ -1509,12 +1531,26 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
     def register_own_sell_order(self, order_id: str) -> None:
         self._own_sell_order_ids.add(order_id)
 
+    def record_sell_creation_allocation(self, order_id: str, allocations: list) -> None:
+        if allocations:
+            self._sell_creation_allocations[order_id] = allocations
+
+    def return_unmatched_buy_entries(self, allocations: list) -> None:
+        for entry in reversed(allocations):
+            self._unmatched_buy_entries.appendleft(entry)
+
     def forget_own_order(self, order_id: str) -> bool:
         # called when an order this bot created is cancelled without filling: it will never produce
         # a fill/trade, so stop tracking it as a future PnL-matching candidate (no-op if untracked)
         was_tracked = order_id in self._own_buy_order_ids or order_id in self._own_sell_order_ids
         self._own_buy_order_ids.discard(order_id)
         self._own_sell_order_ids.discard(order_id)
+        # a cancelled-before-fill sell never produces a trade to top up: return its creation-time
+        # allocation (if any) to the FIFO so those buy fills remain available for the next sell
+        creation_allocations = self._sell_creation_allocations.pop(order_id, None)
+        if creation_allocations:
+            self.return_unmatched_buy_entries(creation_allocations)
+            was_tracked = True
         return was_tracked
 
     def register_buy_fill_for_pnl_matching(self, order_id: str, filled_quantity: decimal.Decimal) -> None:
@@ -1530,16 +1566,25 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             self._registered_buy_fill_order_ids.add(order_id)
 
     def tag_sell_trade_with_fifo_entry(self, trade_dict: dict) -> None:
-        # called once a sell trade is actually recorded (_trade_notification_callback): matching here
-        # (rather than at sell order creation time) lets this sell pair against buys that fill any time
-        # up until this trade is recorded, not just whatever existed when the sell order was created
+        # called once a sell trade is actually recorded (_trade_notification_callback), to top up
+        # whatever was already tagged onto the order at creation time (see create_order) with any
+        # additional buys that filled between this sell's creation and its own fill (e.g. DCA'd into).
+        # The creation-time portion is already on the trade (copied from the order at trade-creation
+        # time): only the shortfall, if any, needs tagging here.
         order_id = trade_dict[trading_enums.ExchangeConstantsOrderColumns.ORDER_ID.value]
         if order_id not in self._own_sell_order_ids:
             # not an order this bot created (e.g. manually placed on the same account): ignore it
             return
         self._own_sell_order_ids.discard(order_id)
         filled_quantity = decimal.Decimal(str(trade_dict[trading_enums.ExchangeConstantsOrderColumns.AMOUNT.value]))
-        entry_allocations = self.allocate_entry_ids_for_sell(filled_quantity)
+        already_allocated = sum(
+            (qty for _, qty in self._sell_creation_allocations.pop(order_id, [])),
+            trading_constants.ZERO
+        )
+        remaining_quantity = filled_quantity - already_allocated
+        if remaining_quantity <= trading_constants.ZERO:
+            return
+        entry_allocations = self.allocate_entry_ids_for_sell(remaining_quantity)
         if not entry_allocations:
             return
         for trade in self.exchange_manager.exchange_personal_data.trades_manager.get_trades(
@@ -1550,6 +1595,36 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             for entry_order_id, _ in entry_allocations:
                 if entry_order_id not in trade.associated_entry_ids:
                     trade.associated_entry_ids.append(entry_order_id)
+
+    def reconcile_missed_fills(self) -> bool:
+        """
+        Safety net for a known core race on rapid fills (observed as "Order has already been
+        cleared" errors from duplicate/overlapping fill-state processing): when that race wins, our
+        OrdersChannel/TradesChannel consumers can end up never notified of a fill that nonetheless
+        went through and got recorded as a Trade. Without this, that order stays stuck in
+        _own_buy_order_ids/_own_sell_order_ids forever and its fill never contributes to PnL
+        matching. Cheap to run often: only inspects orders this producer is already tracking.
+        """
+        trades_manager = self.exchange_manager.exchange_personal_data.trades_manager
+        reconciled = False
+        for order_id in list(self._own_buy_order_ids):
+            trades = trades_manager.get_trades(origin_order_id=order_id)
+            if not trades:
+                continue
+            filled_quantity = sum((trade.executed_quantity for trade in trades), trading_constants.ZERO)
+            self.register_buy_fill_for_pnl_matching(order_id, filled_quantity)
+            reconciled = True
+        for order_id in list(self._own_sell_order_ids):
+            trades = trades_manager.get_trades(origin_order_id=order_id)
+            if not trades:
+                continue
+            filled_quantity = sum((trade.executed_quantity for trade in trades), trading_constants.ZERO)
+            self.tag_sell_trade_with_fifo_entry({
+                trading_enums.ExchangeConstantsOrderColumns.ORDER_ID.value: order_id,
+                trading_enums.ExchangeConstantsOrderColumns.AMOUNT.value: filled_quantity,
+            })
+            reconciled = True
+        return reconciled
 
     @property
     def _pnl_matching_state_table_name(self) -> str:
@@ -1591,6 +1666,10 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             "own_buy_order_ids": list(self._own_buy_order_ids),
             "own_sell_order_ids": list(self._own_sell_order_ids),
             "registered_buy_fill_order_ids": list(self._registered_buy_fill_order_ids),
+            "sell_creation_allocations": {
+                order_id: [[entry_order_id, str(qty)] for entry_order_id, qty in allocations]
+                for order_id, allocations in self._sell_creation_allocations.items()
+            },
         }
         try:
             await run_db.replace_all(self._pnl_matching_state_table_name, [row])
@@ -1618,6 +1697,10 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self._own_buy_order_ids = set(row.get("own_buy_order_ids", []))
         self._own_sell_order_ids = set(row.get("own_sell_order_ids", []))
         self._registered_buy_fill_order_ids = set(row.get("registered_buy_fill_order_ids", []))
+        self._sell_creation_allocations = {
+            order_id: [(entry_order_id, decimal.Decimal(qty)) for entry_order_id, qty in allocations]
+            for order_id, allocations in row.get("sell_creation_allocations", {}).items()
+        }
         self.logger.info(
             f"Restored PnL-matching state for {self.symbol}: "
             f"{len(self._unmatched_buy_entries)} unmatched buy entr(y/ies), "

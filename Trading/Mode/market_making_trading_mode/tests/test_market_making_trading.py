@@ -909,3 +909,158 @@ async def test_load_pnl_matching_state_swallows_read_errors():
         with mock.patch.object(producer, "_get_pnl_matching_state_db", mock.Mock(return_value=broken_db)):
             await producer.load_pnl_matching_state()
         assert list(producer._unmatched_buy_entries) == []
+
+
+async def test_consumer_create_order_sell_tags_from_fifo_at_creation():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        producer.register_buy_fill_for_pnl_matching("buy-1", decimal.Decimal("2"))
+        order_data = market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.SELL,
+            quantity=decimal.Decimal("1"),
+            price=decimal.Decimal("1000"),
+            symbol=symbol,
+        )
+        created_orders = await consumer.create_order(order_data, decimal.Decimal("1000"), SYMBOL_MARKET)
+        assert len(created_orders) == 1
+        # tagged immediately at creation, using the FIFO entry already available: this is what
+        # survives a bot restart, since it's persisted with the order rather than the trade
+        assert created_orders[0].associated_entry_ids == ["buy-1"]
+        assert list(producer._unmatched_buy_entries) == [("buy-1", decimal.Decimal("1"))]
+        assert producer._sell_creation_allocations[created_orders[0].order_id] == [("buy-1", decimal.Decimal("1"))]
+
+
+async def test_consumer_create_order_sell_creation_failure_returns_fifo_entries():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        producer.register_buy_fill_for_pnl_matching("buy-1", decimal.Decimal("2"))
+        order_data = market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.SELL,
+            quantity=decimal.Decimal("1"),
+            price=decimal.Decimal("1000"),
+            symbol=symbol,
+        )
+        with mock.patch.object(producer.trading_mode, "create_order", mock.AsyncMock(return_value=None)):
+            created_orders = await consumer.create_order(order_data, decimal.Decimal("1000"), SYMBOL_MARKET)
+        assert created_orders == []
+        # the tentative allocation must be given back: nothing was actually created to hold it
+        # (the FIFO doesn't merge adjacent same-order-id entries back together, so this may be split
+        # into more than one tuple: check the total returned quantity for this buy order instead)
+        returned_qty = sum(
+            qty for order_id, qty in producer._unmatched_buy_entries if order_id == "buy-1"
+        )
+        assert returned_qty == decimal.Decimal("2")
+        assert producer._sell_creation_allocations == {}
+        assert producer._sell_creation_allocations == {}
+
+
+async def test_order_notification_callback_cancel_returns_creation_allocation_to_fifo():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_sell_order("sell-1")
+        producer.record_sell_creation_allocation("sell-1", [("buy-1", decimal.Decimal("1"))])
+        order = _make_order_notification(trading_enums.OrderStatus.CANCELED.value, order_id="sell-1")
+        with mock.patch.object(producer, "order_cancelled_callback", mock.AsyncMock()):
+            await producer.trading_mode._order_notification_callback(
+                "safetrade", exchange_manager.id, "BTC", symbol, order, "state_transition", False
+            )
+        assert "sell-1" not in producer._own_sell_order_ids
+        assert "sell-1" not in producer._sell_creation_allocations
+        assert list(producer._unmatched_buy_entries) == [("buy-1", decimal.Decimal("1"))]
+
+
+async def test_tag_sell_trade_with_fifo_entry_tops_up_beyond_creation_allocation():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        # only half of the sell's quantity was covered by the FIFO at creation time
+        producer.register_own_sell_order("sell-1")
+        producer.record_sell_creation_allocation("sell-1", [("buy-1", decimal.Decimal("1"))])
+        # a further buy filled after the sell was created but before it filled (DCA)
+        producer.register_own_buy_order("buy-2")
+        producer.register_buy_fill_for_pnl_matching("buy-2", decimal.Decimal("1"))
+        fake_trade = _FakeTrade()
+        with mock.patch.object(
+            exchange_manager.exchange_personal_data.trades_manager, "get_trades",
+            mock.Mock(return_value=[fake_trade])
+        ):
+            producer.tag_sell_trade_with_fifo_entry(_make_sell_trade_dict("sell-1", amount="2"))
+        # only the shortfall (2 - 1 already allocated at creation) is topped up here
+        assert fake_trade.associated_entry_ids == ["buy-2"]
+        assert "sell-1" not in producer._sell_creation_allocations
+        assert list(producer._unmatched_buy_entries) == []
+
+
+async def test_tag_sell_trade_with_fifo_entry_no_top_up_when_creation_allocation_covers_fill():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_sell_order("sell-1")
+        producer.record_sell_creation_allocation("sell-1", [("buy-1", decimal.Decimal("1"))])
+        with mock.patch.object(
+            exchange_manager.exchange_personal_data.trades_manager, "get_trades", mock.Mock()
+        ) as get_trades_mock:
+            producer.tag_sell_trade_with_fifo_entry(_make_sell_trade_dict("sell-1", amount="1"))
+        # fully covered already at creation: no need to look up/mutate the trade at all
+        get_trades_mock.assert_not_called()
+        assert "sell-1" not in producer._sell_creation_allocations
+
+
+async def test_reconcile_missed_fills_registers_untracked_buy_fill():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        fake_trade = _FakeTrade()
+        fake_trade.executed_quantity = decimal.Decimal("1.5")
+        with mock.patch.object(
+            exchange_manager.exchange_personal_data.trades_manager, "get_trades",
+            mock.Mock(return_value=[fake_trade])
+        ):
+            reconciled = producer.reconcile_missed_fills()
+        assert reconciled is True
+        assert "buy-1" not in producer._own_buy_order_ids
+        assert list(producer._unmatched_buy_entries) == [("buy-1", decimal.Decimal("1.5"))]
+
+
+async def test_reconcile_missed_fills_tags_untracked_sell_fill():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        producer.register_buy_fill_for_pnl_matching("buy-1", decimal.Decimal("2"))
+        producer.register_own_sell_order("sell-1")
+        fake_trade = _FakeTrade()
+        fake_trade.executed_quantity = decimal.Decimal("1")
+        with mock.patch.object(
+            exchange_manager.exchange_personal_data.trades_manager, "get_trades",
+            mock.Mock(return_value=[fake_trade])
+        ):
+            reconciled = producer.reconcile_missed_fills()
+        assert reconciled is True
+        assert "sell-1" not in producer._own_sell_order_ids
+        assert fake_trade.associated_entry_ids == ["buy-1"]
+
+
+async def test_reconcile_missed_fills_no_op_when_nothing_tracked_or_no_trades():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        producer.register_own_sell_order("sell-1")
+        with mock.patch.object(
+            exchange_manager.exchange_personal_data.trades_manager, "get_trades", mock.Mock(return_value=[])
+        ):
+            reconciled = producer.reconcile_missed_fills()
+        assert reconciled is False
+        assert "buy-1" in producer._own_buy_order_ids
+        assert "sell-1" in producer._own_sell_order_ids
+
+
+async def test_save_then_load_pnl_matching_state_round_trips_sell_creation_allocations():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        fake_db = _FakeRunDatabase()
+        producer.record_sell_creation_allocation("sell-1", [("buy-1", decimal.Decimal("0.5"))])
+        with mock.patch.object(producer, "_get_pnl_matching_state_db", mock.Mock(return_value=fake_db)):
+            await producer.save_pnl_matching_state()
+            producer._sell_creation_allocations = {}
+            await producer.load_pnl_matching_state()
+        assert producer._sell_creation_allocations == {"sell-1": [("buy-1", decimal.Decimal("0.5"))]}
