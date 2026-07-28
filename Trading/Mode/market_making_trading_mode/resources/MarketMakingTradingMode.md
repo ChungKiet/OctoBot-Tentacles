@@ -20,16 +20,18 @@ The strategy will use all available funds, up to a maximum of what is necessary 
 Note: The strategy does not create artificial volume by forcing market orders, it focuses on maintaining an optimized 
 order book.
 
-Realized profit and loss is tracked by matching each sell against the oldest not-yet-matched buy fill(s) it covers
-(FIFO cost basis), scoped to this bot's own orders. This is what populates the Profit & Loss history.
+Realized profit and loss is tracked by matching each sell trade, once it is filled, against the oldest not-yet-matched
+buy fill(s) it covers (FIFO cost basis), scoped to this bot's own orders. Matching happens at the time a sell fills
+rather than when it was placed, so buys that fill after a sell order was created (for example when dollar-cost
+averaging into a position) are still matched correctly. This is what populates the Profit & Loss history.
 
 ### Configuration
 - Bids and asks counts define how many orders should be maintained within the book (up to 20 per side)
 - Min spread is the distance (as a % of the current price) between the highest bid and lowest ask
 - Max spread is the distance (as a % of the current price) between the lowest bid and highest ask
 - Reference exchange is the exchange to get the current price of the traded pair from. It should be a very liquid exchange to avoid arbitrage opportunities.
-- Order quote amount is a fixed size, in quote currency, for every order. When set, it takes priority over the total liquidity amount and the daily volume based sizing.
-- Total liquidity amount is the total size, in quote currency, of all bid orders combined (mirrored on the ask side at the reference price). It is spread across orders according to the book shape. Ignored when order quote amount is set.
+- Order quote amount is a fixed size, in quote currency, for every order. When set, it takes priority over the daily volume based sizing: every order is created at exactly this size.
+- Total liquidity amount is the total size, in quote currency, of all bid orders combined (mirrored on the ask side at the reference price). When order quote amount is not set, it is spread across orders according to the book shape. When order quote amount is also set, it instead caps how many fixed-size orders can be created per side (fewer full-size orders rather than shrinking them), so a side's total never exceeds this budget.
 - Book shape controls how order sizes are distributed across the book: decreasing (smaller orders closer to the current price), increasing (larger orders closer to the current price) or random.
 - Max base/quote budget caps how much of each currency this strategy is allowed to use, protecting the rest of the portfolio. Set to 0 for no limit.
 - Max volatility %, volatility period and volatility spread multiplier implement a basic risk guard: when the reference price strays further than the configured percentage from its recent average, the spread is temporarily widened (multiplied by the spread multiplier) to reduce the risk of being adversely filled during a sharp price move. Set max volatility % to 0 to disable.
