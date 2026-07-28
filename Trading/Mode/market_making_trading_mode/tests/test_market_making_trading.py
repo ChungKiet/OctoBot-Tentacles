@@ -858,6 +858,28 @@ async def test_save_pnl_matching_state_no_op_without_db():
             await producer.save_pnl_matching_state()
 
 
+async def test_save_pnl_matching_state_no_op_before_initial_load():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        fake_db = _FakeRunDatabase()
+        # simulate real disk state from a previous run, already present before this producer
+        # ever calls load_pnl_matching_state() (e.g. the exchange replaying historical trades
+        # through _trade_notification_callback before start() gets to load): saving now, with
+        # this producer's still-empty freshly-constructed state, must not clobber it
+        fake_db.tables[producer._pnl_matching_state_table_name] = [{
+            "unmatched_buy_entries": [["buy-1", "2"]],
+            "own_buy_order_ids": [],
+            "own_sell_order_ids": [],
+            "registered_buy_fill_order_ids": ["buy-1"],
+            "sell_creation_allocations": {},
+        }]
+        with mock.patch.object(producer, "_get_pnl_matching_state_db", mock.Mock(return_value=fake_db)):
+            assert not producer._pnl_state_loaded
+            await producer.save_pnl_matching_state()
+            rows = await fake_db.all(producer._pnl_matching_state_table_name)
+        assert rows[0]["unmatched_buy_entries"] == [["buy-1", "2"]]
+
+
 async def test_load_pnl_matching_state_no_op_without_db():
     symbol = "BTC/USDT"
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
@@ -870,11 +892,15 @@ async def test_save_then_load_pnl_matching_state_round_trip():
     symbol = "BTC/USDT"
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
         fake_db = _FakeRunDatabase()
-        producer.register_own_buy_order("buy-1")
-        producer.register_buy_fill_for_pnl_matching("buy-1", decimal.Decimal("1.5"))
-        producer.register_own_buy_order("buy-2")
-        producer.register_own_sell_order("sell-1")
         with mock.patch.object(producer, "_get_pnl_matching_state_db", mock.Mock(return_value=fake_db)):
+            # save_pnl_matching_state() is a no-op until the initial load has run at least once
+            # (otherwise this producer's still-empty startup state could clobber real saved data)
+            await producer.load_pnl_matching_state()
+
+            producer.register_own_buy_order("buy-1")
+            producer.register_buy_fill_for_pnl_matching("buy-1", decimal.Decimal("1.5"))
+            producer.register_own_buy_order("buy-2")
+            producer.register_own_sell_order("sell-1")
             await producer.save_pnl_matching_state()
 
             # simulate a restart: fresh in-memory state, then reload from the (fake) disk-backed db
@@ -1058,8 +1084,9 @@ async def test_save_then_load_pnl_matching_state_round_trips_sell_creation_alloc
     symbol = "BTC/USDT"
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
         fake_db = _FakeRunDatabase()
-        producer.record_sell_creation_allocation("sell-1", [("buy-1", decimal.Decimal("0.5"))])
         with mock.patch.object(producer, "_get_pnl_matching_state_db", mock.Mock(return_value=fake_db)):
+            await producer.load_pnl_matching_state()
+            producer.record_sell_creation_allocation("sell-1", [("buy-1", decimal.Decimal("0.5"))])
             await producer.save_pnl_matching_state()
             producer._sell_creation_allocations = {}
             await producer.load_pnl_matching_state()
