@@ -26,8 +26,7 @@ import octobot_trading.enums as trading_enums
 import octobot_trading.exchanges as exchanges
 import octobot_trading.exchanges.connectors.ccxt.enums as ccxt_enums
 
-# TODO: temporarily pointed at the dev sandbox for testing, revert to production before release
-SAFETRADE_BASE_URL = "https://dev.zsmartex.com/api/v2"
+SAFETRADE_BASE_URL = "https://safetrade.com/api/v2"
 SAFETRADE_WS_BASE = "wss://safetrade.com/api/v2/websocket"
 REST_KEY = "rest"
 
