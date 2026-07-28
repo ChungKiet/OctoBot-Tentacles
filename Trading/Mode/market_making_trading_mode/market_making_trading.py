@@ -706,6 +706,12 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         # what was already known at creation (e.g. DCA: more buys filled after this sell was created),
         # and so a cancelled-before-fill sell can return its share to the FIFO (see forget_own_order).
         self._sell_creation_allocations: dict[str, list] = {}
+        # guards save_pnl_matching_state() until load_pnl_matching_state() has run at least once:
+        # on startup, the exchange replays historical trades through the same TradesChannel our
+        # _trade_notification_callback listens on (sometimes without old_trade correctly set), which
+        # would otherwise call save with this producer's still-empty freshly-constructed state and
+        # overwrite the real persisted data on disk before it's ever loaded back in
+        self._pnl_state_loaded: bool = False
 
         try:
             self._load_symbol_trading_config()
@@ -1656,6 +1662,13 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         state is trusted as-is and not reconciled against actual exchange/portfolio activity that
         may have happened while this bot instance was not running.
         """
+        if not self._pnl_state_loaded:
+            # load_pnl_matching_state() hasn't run yet: saving now would overwrite the real
+            # persisted data with this producer's still-empty freshly-constructed state (this
+            # actually happens on every startup: the exchange replays historical trades through
+            # the same TradesChannel _trade_notification_callback listens on before our own
+            # start() gets to call load_pnl_matching_state())
+            return
         run_db = self._get_pnl_matching_state_db()
         if run_db is None:
             return
@@ -1681,13 +1694,16 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
     async def load_pnl_matching_state(self) -> None:
         run_db = self._get_pnl_matching_state_db()
         if run_db is None:
+            self._pnl_state_loaded = True
             return
         try:
             rows = await run_db.all(self._pnl_matching_state_table_name)
         except Exception as err:
             self.logger.exception(err, True, f"Failed to load PnL-matching state: {err}")
+            self._pnl_state_loaded = True
             return
         if not rows:
+            self._pnl_state_loaded = True
             return
         row = rows[-1]
         self._unmatched_buy_entries = collections.deque(
@@ -1707,6 +1723,7 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             f"{len(self._own_buy_order_ids)} pending own buy order(s), "
             f"{len(self._own_sell_order_ids)} pending own sell order(s)"
         )
+        self._pnl_state_loaded = True
 
     def _clamp_to_budget(self, base: decimal.Decimal, quote: decimal.Decimal) -> (decimal.Decimal, decimal.Decimal):
         clamped_base = min(base, self.max_base_budget) if self.max_base_budget > trading_constants.ZERO else base
