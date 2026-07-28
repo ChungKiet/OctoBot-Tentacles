@@ -411,7 +411,7 @@ def test_compute_distribution_with_total_liquidity_quote_amount():
     assert total_liquidity_quote_amount * decimal.Decimal("0.99") <= total_ask_quote_volume <= total_liquidity_quote_amount
 
 
-def test_total_liquidity_quote_amount_ignored_when_order_quote_amount_set():
+def test_order_quote_amount_sizing_unaffected_when_liquidity_budget_not_binding():
     price = decimal.Decimal("50000")
     distribution = order_book_distribution.OrderBookDistribution(
         BIDS_COUNT, ASKS_COUNT, MIN_SPREAD, MAX_SPREAD,
@@ -421,6 +421,37 @@ def test_total_liquidity_quote_amount_ignored_when_order_quote_amount_set():
     distribution.compute_distribution(
         price, decimal.Decimal("10"), decimal.Decimal("450000"), SYMBOL_MARKET
     )
-    # order_quote_amount takes priority: each bid is worth ~100 quote, not derived from total_liquidity_quote_amount
+    # budget (999999) comfortably covers BIDS_COUNT/ASKS_COUNT * 100: every order is created at full size
+    assert len(distribution.bids) == BIDS_COUNT
+    assert len(distribution.asks) == ASKS_COUNT
     for order in distribution.bids:
         assert round(order.amount * order.price, 0) == decimal.Decimal("100")
+    for order in distribution.asks:
+        assert round(order.amount * price, 0) == decimal.Decimal("100")
+
+
+def test_total_liquidity_quote_amount_caps_order_count_when_order_quote_amount_set():
+    price = decimal.Decimal("50000")
+    # budget only covers 2 full-size (100 quote) orders per side, out of the configured 5
+    distribution = order_book_distribution.OrderBookDistribution(
+        BIDS_COUNT, ASKS_COUNT, MIN_SPREAD, MAX_SPREAD,
+        order_quote_amount=decimal.Decimal("100"),
+        total_liquidity_quote_amount=decimal.Decimal("250"),
+    )
+    distribution.compute_distribution(
+        price, decimal.Decimal("10"), decimal.Decimal("450000"), SYMBOL_MARKET
+    )
+    live_bids = [o for o in distribution.bids if o.amount > trading_constants.ZERO]
+    live_asks = [o for o in distribution.asks if o.amount > trading_constants.ZERO]
+    # fewer, full-size orders rather than shrinking every order to fit the budget
+    assert len(live_bids) == 2
+    assert len(live_asks) == 2
+    for order in live_bids:
+        assert round(order.amount * order.price, 0) == decimal.Decimal("100")
+    for order in live_asks:
+        assert round(order.amount * price, 0) == decimal.Decimal("100")
+    # the orders kept are the ones closest to the reference price (order_prices are sorted inside-out)
+    closest_bid_prices = sorted((o.price for o in distribution.bids), reverse=True)[:2]
+    closest_ask_prices = sorted(o.price for o in distribution.asks)[:2]
+    assert sorted((o.price for o in live_bids), reverse=True) == closest_bid_prices
+    assert sorted(o.price for o in live_asks) == closest_ask_prices

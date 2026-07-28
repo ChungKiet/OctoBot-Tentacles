@@ -410,6 +410,10 @@ class OrderBookDistribution:
                     (self.order_quote_amount / reference_price) if reference_price else self.order_quote_amount
                     for _ in order_prices
                 ]
+            # even with a fixed per-order size, don't let the side's total exceed the configured
+            # liquidity budget: keep as many orders closest to the reference price as the budget
+            # allows (order_prices/order_volumes are sorted inside-out) and drop the further-out ones
+            order_volumes = self._cap_order_volumes_to_liquidity_budget(order_volumes)
         else:
             total_volume = self._get_total_volume_to_use(
                 side, reference_price, reference_volume, order_prices, available_funds, False
@@ -435,6 +439,22 @@ class OrderBookDistribution:
                 side,
             )
             for price, volume in zip(order_prices, order_volumes)
+        ]
+
+    def _cap_order_volumes_to_liquidity_budget(self, order_volumes: list) -> list:
+        # each order is worth exactly order_quote_amount (in quote currency, at its own price for buys or
+        # at the reference price for sells) by construction: capping the order count this way is
+        # equivalent to capping the side's total quote value at total_liquidity_quote_amount
+        if (
+            self.total_liquidity_quote_amount is None
+            or self.order_quote_amount is None
+            or self.order_quote_amount <= trading_constants.ZERO
+        ):
+            return order_volumes
+        max_orders_within_budget = int(self.total_liquidity_quote_amount / self.order_quote_amount)
+        return [
+            volume if i < max_orders_within_budget else trading_constants.ZERO
+            for i, volume in enumerate(order_volumes)
         ]
 
     def can_create_at_least_one_order(self, sides: list[trading_enums.TradeOrderSide], symbol_market: dict) -> bool:
@@ -775,6 +795,15 @@ class OrderBookDistribution:
             orders_count = decimal.Decimal(str(
                 self.bids_count if side == trading_enums.TradeOrderSide.BUY else self.asks_count
             ))
+            if self.total_liquidity_quote_amount is not None and self.order_quote_amount > trading_constants.ZERO:
+                # mirror the order count cap applied in _get_target_orders so depth checks reflect
+                # the orders that will actually be created rather than the pre-cap configured count
+                orders_count = min(
+                    orders_count,
+                    (self.total_liquidity_quote_amount / self.order_quote_amount).to_integral_value(
+                        rounding=decimal.ROUND_FLOOR
+                    )
+                )
             if side == trading_enums.TradeOrderSide.BUY:
                 return self.order_quote_amount * orders_count
             return (self.order_quote_amount / reference_price * orders_count) if reference_price else trading_constants.ZERO
