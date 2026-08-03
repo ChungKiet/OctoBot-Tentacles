@@ -96,6 +96,42 @@ class SkippedAction(Exception):
     pass
 
 
+@dataclasses.dataclass
+class _FillRateBucket:
+    minute_ts: int
+    filled_quote_value: decimal.Decimal
+
+
+class SideFillRateTracker:
+    """
+    Rolling per-minute-bucket tracker of filled quote-value on one order side, used by the fill-rate
+    circuit breaker to detect an abnormal one-sided fill burst (a sweep). Mirrors the bucketing
+    approach of volatility_threshold.VolatilityThresholdChecker.
+    """
+
+    def __init__(self, window_in_minutes: float):
+        self.window_in_minutes: float = window_in_minutes
+        self._buckets: list[_FillRateBucket] = []
+
+    def on_fill(self, quote_value: decimal.Decimal, current_time: float) -> None:
+        minute_ts = int(current_time - (current_time % common_constants.MINUTE_TO_SECONDS))
+        if self._buckets and self._buckets[-1].minute_ts == minute_ts:
+            self._buckets[-1].filled_quote_value += quote_value
+        else:
+            self._buckets.append(_FillRateBucket(minute_ts, quote_value))
+        # +1 to keep the current minute's bucket within the window as well
+        oldest_allowed_minute_ts = minute_ts - int(self.window_in_minutes)
+        self._buckets = [b for b in self._buckets if b.minute_ts >= oldest_allowed_minute_ts]
+
+    def get_filled_quote_value_in_window(self, current_time: float) -> decimal.Decimal:
+        minute_ts = int(current_time - (current_time % common_constants.MINUTE_TO_SECONDS))
+        oldest_allowed_minute_ts = minute_ts - int(self.window_in_minutes)
+        return sum(
+            (b.filled_quote_value for b in self._buckets if b.minute_ts >= oldest_allowed_minute_ts),
+            trading_constants.ZERO
+        )
+
+
 class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
     REQUIRE_TRADES_HISTORY = False   # set True when this trading mode needs the trade history to operate
     SUPPORTS_INITIAL_PORTFOLIO_OPTIMIZATION = False  # set True when self._optimize_initial_portfolio is implemented
@@ -115,6 +151,11 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
     MAX_VOLATILITY_PERCENT = "max_volatility_percent"
     VOLATILITY_PERIOD_MINUTES = "volatility_period_minutes"
     VOLATILITY_SPREAD_MULTIPLIER = "volatility_spread_multiplier"
+    TARGET_BASE_RATIO = "target_base_ratio"
+    MAX_INVENTORY_SKEW_PERCENT = "max_inventory_skew_percent"
+    FILL_RATE_WINDOW_MINUTES = "fill_rate_window_minutes"
+    MAX_FILL_RATE_MULTIPLIER = "max_fill_rate_multiplier"
+    FILL_RATE_COOLDOWN_MINUTES = "fill_rate_cooldown_minutes"
     LOCAL_EXCHANGE_PRICE = "local"
 
     MIN_SPREAD_DESC = "Min spread %: Percentage of the current price to use as bid-ask spread."
@@ -166,6 +207,30 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
     )
     VOLATILITY_SPREAD_MULTIPLIER_DESC = (
         "Volatility spread multiplier: factor applied to min/max spread while the volatility guard is triggered."
+    )
+    TARGET_BASE_RATIO_DESC = (
+        "Target base ratio: target fraction (0-1) of portfolio value (in quote terms) to hold as base "
+        "currency. When holdings drift from this ratio, the side that would worsen the imbalance "
+        "(buying when already base-heavy, selling when already quote-heavy) gets scaled down."
+    )
+    MAX_INVENTORY_SKEW_PERCENT_DESC = (
+        "Max inventory skew %: how much to shrink the over-exposed side's order volumes when holdings "
+        "are at their furthest allowed deviation from the target base ratio. Set to 0 to disable "
+        "inventory-based skewing."
+    )
+    FILL_RATE_WINDOW_MINUTES_DESC = (
+        "Fill rate window (minutes): rolling window used to sum how much quote value filled on each "
+        "side, to detect an abnormal one-sided fill burst (a sweep)."
+    )
+    MAX_FILL_RATE_MULTIPLIER_DESC = (
+        "Max fill rate multiplier: trigger the fill-rate circuit breaker when a side's filled quote "
+        "value within the fill rate window exceeds this multiple of that side's configured target "
+        "liquidity. Set to 0 to disable the circuit breaker."
+    )
+    FILL_RATE_COOLDOWN_MINUTES_DESC = (
+        "Fill rate cooldown (minutes): once the fill-rate circuit breaker triggers on a side, how long "
+        "that side stays paused (no new orders, existing orders on that side cancelled) before "
+        "resuming normal quoting."
     )
 
     def init_user_inputs(self, inputs: dict) -> None:
@@ -237,6 +302,30 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
         self.UI.user_input(
             self.VOLATILITY_SPREAD_MULTIPLIER, commons_enums.UserInputTypes.FLOAT, 2, inputs,
             min_val=1, title=self.VOLATILITY_SPREAD_MULTIPLIER_DESC,
+        )
+        self.UI.user_input(
+            self.TARGET_BASE_RATIO, commons_enums.UserInputTypes.FLOAT, 0.5, inputs,
+            min_val=0, max_val=1, title=self.TARGET_BASE_RATIO_DESC,
+        )
+        self.UI.user_input(
+            # disabled (0) by default, same convention as MAX_VOLATILITY_PERCENT: this changes quoting
+            # behavior and should be an explicit opt-in per pair, not silently active for every user of
+            # this tentacle
+            self.MAX_INVENTORY_SKEW_PERCENT, commons_enums.UserInputTypes.FLOAT, 0, inputs,
+            min_val=0, max_val=100, title=self.MAX_INVENTORY_SKEW_PERCENT_DESC,
+        )
+        self.UI.user_input(
+            self.FILL_RATE_WINDOW_MINUTES, commons_enums.UserInputTypes.FLOAT, 5, inputs,
+            min_val=1, title=self.FILL_RATE_WINDOW_MINUTES_DESC,
+        )
+        self.UI.user_input(
+            # disabled (0) by default: see MAX_INVENTORY_SKEW_PERCENT above
+            self.MAX_FILL_RATE_MULTIPLIER, commons_enums.UserInputTypes.FLOAT, 0, inputs,
+            min_val=0, title=self.MAX_FILL_RATE_MULTIPLIER_DESC,
+        )
+        self.UI.user_input(
+            self.FILL_RATE_COOLDOWN_MINUTES, commons_enums.UserInputTypes.FLOAT, 15, inputs,
+            min_val=0, title=self.FILL_RATE_COOLDOWN_MINUTES_DESC,
         )
 
     def get_current_state(self) -> (str, float):
@@ -374,7 +463,11 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
 
     @classmethod
     def get_order_book_distribution(
-        cls, pair_config: dict, spread_multiplier: decimal.Decimal = trading_constants.ONE
+        cls, pair_config: dict, spread_multiplier: decimal.Decimal = trading_constants.ONE,
+        bid_volume_scale: decimal.Decimal = trading_constants.ONE,
+        ask_volume_scale: decimal.Decimal = trading_constants.ONE,
+        bids_count_override: typing.Optional[int] = None,
+        asks_count_override: typing.Optional[int] = None,
     ) -> order_book_distribution.OrderBookDistribution:
         try:
             min_spread = decimal.Decimal(str(pair_config[cls.MIN_SPREAD] / 100)) * spread_multiplier
@@ -386,8 +479,10 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
                     / trading_constants.ONE_HUNDRED
                 )
                 min_spread = min(min_spread, allowed_min_spread)
-            bids_count = int(pair_config[cls.BIDS_COUNT])
-            asks_count = int(pair_config[cls.ASKS_COUNT])
+            # bids_count_override / asks_count_override: used by the fill-rate circuit breaker to pause
+            # (count=0) a side that just absorbed an abnormal one-sided fill burst
+            bids_count = int(pair_config[cls.BIDS_COUNT]) if bids_count_override is None else bids_count_override
+            asks_count = int(pair_config[cls.ASKS_COUNT]) if asks_count_override is None else asks_count_override
             raw_quote_amount = pair_config.get(cls.ORDER_QUOTE_AMOUNT, 100)
             order_quote_amount = decimal.Decimal(str(raw_quote_amount)) if raw_quote_amount else None
             raw_total_liquidity_amount = pair_config.get(cls.TOTAL_LIQUIDITY_QUOTE_AMOUNT, 0)
@@ -400,6 +495,8 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
                 order_quote_amount=order_quote_amount,
                 total_liquidity_quote_amount=total_liquidity_quote_amount,
                 direction=direction,
+                bid_volume_scale=bid_volume_scale,
+                ask_volume_scale=ask_volume_scale,
             )
         except TypeError as err:
             raise ValueError(f"Invalid config value: {err}") from err
@@ -666,6 +763,25 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self.volatility_spread_multiplier: decimal.Decimal = trading_constants.ONE
         self._last_volatility_guard_log_at: float = 0
 
+        # inventory skew: target fraction of portfolio value (quote terms) to hold as base currency,
+        # and how much to shrink the over-exposed side's volumes at max deviation from that target
+        self.target_base_ratio: decimal.Decimal = decimal.Decimal("0.5")
+        self.max_inventory_skew_percent: decimal.Decimal = trading_constants.ZERO
+
+        # guaranteed post-buy relist: base quantity from recent buy fills not yet reflected as an ask
+        # in a created orders plan. Added to in order_filled_callback, drained in _apply_pending_relist.
+        self._pending_relist_base_amount: decimal.Decimal = trading_constants.ZERO
+
+        # fill-rate circuit breaker: detects an abnormal one-sided fill burst (a sweep) and pauses that
+        # side (no new orders, existing ones on that side cancelled) for a cooldown period
+        self.max_fill_rate_multiplier: decimal.Decimal = trading_constants.ZERO
+        self.fill_rate_cooldown_seconds: float = 0
+        self._buy_fill_rate_tracker: typing.Optional[SideFillRateTracker] = None
+        self._sell_fill_rate_tracker: typing.Optional[SideFillRateTracker] = None
+        # side -> exchange time (seconds) until which that side stays paused
+        self._fill_rate_cooldown_until_by_side: dict[trading_enums.TradeOrderSide, float] = {}
+        self._last_fill_rate_breaker_log_at: float = 0
+
         self.symbol_trading_config: dict = None
         self.healthy = False
         self.is_first_execution: bool = True
@@ -759,6 +875,27 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self.volatility_spread_multiplier = decimal.Decimal(str(
             self.symbol_trading_config.get(self.trading_mode.VOLATILITY_SPREAD_MULTIPLIER, 2) or 2
         ))
+        self.target_base_ratio = decimal.Decimal(str(
+            self.symbol_trading_config.get(self.trading_mode.TARGET_BASE_RATIO, "0.5") or "0.5"
+        ))
+        self.max_inventory_skew_percent = decimal.Decimal(str(
+            self.symbol_trading_config.get(self.trading_mode.MAX_INVENTORY_SKEW_PERCENT, 0) or 0
+        ))
+        self.max_fill_rate_multiplier = decimal.Decimal(str(
+            self.symbol_trading_config.get(self.trading_mode.MAX_FILL_RATE_MULTIPLIER, 0) or 0
+        ))
+        self.fill_rate_cooldown_seconds = float(
+            self.symbol_trading_config.get(self.trading_mode.FILL_RATE_COOLDOWN_MINUTES, 15) or 15
+        ) * common_constants.MINUTE_TO_SECONDS
+        if self.max_fill_rate_multiplier > trading_constants.ZERO:
+            fill_rate_window_minutes = float(
+                self.symbol_trading_config.get(self.trading_mode.FILL_RATE_WINDOW_MINUTES, 5) or 5
+            )
+            self._buy_fill_rate_tracker = SideFillRateTracker(fill_rate_window_minutes)
+            self._sell_fill_rate_tracker = SideFillRateTracker(fill_rate_window_minutes)
+        else:
+            self._buy_fill_rate_tracker = None
+            self._sell_fill_rate_tracker = None
         if len(self.exchange_manager.exchange_config.traded_symbols) > 1:
             error = (
                 f"Multiple trading pair is not supported on {self.trading_mode.get_name()}. "
@@ -1035,6 +1172,21 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
 
         # 2. cancel outdated orders
         outdated_orders = self._get_orders_to_cancel(sorted_orders, reference_price)
+        buy_breaker_active = self._is_fill_rate_breaker_active(trading_enums.TradeOrderSide.BUY)
+        sell_breaker_active = self._is_fill_rate_breaker_active(trading_enums.TradeOrderSide.SELL)
+        if buy_breaker_active or sell_breaker_active:
+            # a paused side's resting orders should be pulled too, not just excluded from future creates:
+            # they were quoted before the breaker triggered and could still get hit during a sweep
+            outdated_order_ids = {o.order_id for o in outdated_orders}
+            for order in sorted_orders:
+                if order.order_id in outdated_order_ids:
+                    continue
+                if (
+                    (buy_breaker_active and order.side == trading_enums.TradeOrderSide.BUY)
+                    or (sell_breaker_active and order.side == trading_enums.TradeOrderSide.SELL)
+                ):
+                    outdated_orders.append(order)
+                    outdated_order_ids.add(order.order_id)
         if outdated_orders:
             self.logger.info(
                 f"{len(outdated_orders)} outdated orders for {self.symbol} on {self.exchange_manager.exchange_name} (trigger_source: {trigger_source}): "
@@ -1042,11 +1194,28 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             )
 
         # get ideal distribution: widen the spread when the volatility guard is triggered to reduce
-        # adverse-selection risk instead of fully pausing quoting
+        # adverse-selection risk instead of fully pausing quoting; skew volumes toward reducing an
+        # existing base/quote imbalance; pause (count=0) a side that just absorbed an abnormal fill burst
+        bid_skew_scale, ask_skew_scale = self._get_inventory_skew(available_base, available_quote, reference_price)
+        spread_multiplier = (
+            self.volatility_spread_multiplier
+            if self._is_volatility_guard_triggered(reference_price) else trading_constants.ONE
+        )
         distribution_to_use = self.order_book_distribution
-        if self._is_volatility_guard_triggered(reference_price):
+        if (
+            spread_multiplier != trading_constants.ONE
+            or bid_skew_scale != trading_constants.ONE
+            or ask_skew_scale != trading_constants.ONE
+            or buy_breaker_active
+            or sell_breaker_active
+        ):
             distribution_to_use = self.trading_mode.get_order_book_distribution(
-                self.symbol_trading_config, spread_multiplier=self.volatility_spread_multiplier
+                self.symbol_trading_config,
+                spread_multiplier=spread_multiplier,
+                bid_volume_scale=bid_skew_scale,
+                ask_volume_scale=ask_skew_scale,
+                bids_count_override=0 if buy_breaker_active else None,
+                asks_count_override=0 if sell_breaker_active else None,
             )
         ideal_distribution = distribution_to_use.compute_distribution(
             reference_price,
@@ -1117,11 +1286,18 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             can_just_replace_a_few_orders = False
             self.logger.info(f"Scheduling full order book refresh: {err}")
 
+        # sides that are only "missing" because the fill-rate circuit breaker intentionally paused
+        # them: not a real funds/config issue, so they shouldn't raise a critical notification
+        missing_orders_sides_to_notify = [
+            side for side in missing_all_orders_sides if not self._is_fill_rate_breaker_active(side)
+        ]
+
         if can_just_replace_a_few_orders:
             if sum(o.amount for o in created_orders) <= trading_constants.ZERO:
                 # no order can be created (not enough funds)
                 created_orders = []
-                await self._send_missing_funds_critical_notification(missing_all_orders_sides)
+                if missing_orders_sides_to_notify:
+                    await self._send_missing_funds_critical_notification(missing_orders_sides_to_notify)
                 self.logger.info(
                     f"No order to create (order amounts is 0), leaving book as is [trigger source: {trigger_source}]"
                 )
@@ -1136,12 +1312,16 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         if can_just_replace_a_few_orders:
             # A. Threshold is not met
             if not (outdated_orders or cancelled_orders or created_orders):
-                # A.1: no order to replace, nothing to do
-                self.logger.debug(
-                    f"{self.symbol} {self.exchange_manager.exchange_name} orders are up to date "
-                    f"[trigger source: {trigger_source}]"
-                )
-                return True
+                # A.1: no order to replace according to the normal recompute. Still fall through to the
+                # common scheduling tail (instead of returning here) when a buy fill hasn't been fully
+                # relisted yet: _apply_pending_relist will inject the missing sell into an empty plan.
+                if self._pending_relist_base_amount <= trading_constants.ZERO:
+                    self.logger.debug(
+                        f"{self.symbol} {self.exchange_manager.exchange_name} orders are up to date "
+                        f"[trigger source: {trigger_source}]"
+                    )
+                    return True
+                order_actions_plan = OrdersUpdatePlan()
             else:
                 # A.2: orders are just created to fill the order book
                 self.logger.info(
@@ -1180,8 +1360,12 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
                     else:
                         ideal_distribution.asks.clear()
                 skip_iteration = not created_orders and not cancelled_orders
-                error_details = await self._send_missing_funds_critical_notification(missing_all_orders_sides)
-                self.logger.warning(f"{'Skipped iteration: ' if skip_iteration else ''}{error_details}")
+                error_details = (
+                    await self._send_missing_funds_critical_notification(missing_orders_sides_to_notify)
+                    if missing_orders_sides_to_notify else ""
+                )
+                if error_details:
+                    self.logger.warning(f"{'Skipped iteration: ' if skip_iteration else ''}{error_details}")
                 if skip_iteration:
                     # all the orders to create can't actually be created and there is nothing to replace: nothing to do
                     return True
@@ -1189,6 +1373,11 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             order_actions_plan = self._get_replace_full_book_plan(
                 outdated_orders, sorted_orders, ideal_distribution
             )
+
+        # guaranteed post-buy relist: make sure recently bought inventory is (at least) covered by an
+        # ask in this very plan, even when the normal recompute's steady-state ask sizing wouldn't
+        # otherwise reflect a sudden windfall from an abnormal buy fill
+        self._apply_pending_relist(order_actions_plan, reference_price, symbol_market)
 
         order_actions_plan.trigger_source = trigger_source
         # 4. push orders creation and cancel plan
@@ -1512,6 +1701,123 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
                 self._last_volatility_guard_log_at = current_minute_ts
         return is_triggered
 
+    def _get_inventory_skew(
+        self, available_base: decimal.Decimal, available_quote: decimal.Decimal, reference_price: decimal.Decimal
+    ) -> (decimal.Decimal, decimal.Decimal):
+        """
+        Returns (bid_volume_scale, ask_volume_scale), each in [1 - max_inventory_skew_percent/100, 1]:
+        shrinks whichever side's normal quoting would worsen an existing base/quote imbalance relative
+        to target_base_ratio (buying more while already base-heavy, selling more while already
+        quote-heavy). Never grows the other side: that's already bounded by available funds elsewhere.
+        """
+        if self.max_inventory_skew_percent <= trading_constants.ZERO or reference_price <= trading_constants.ZERO:
+            return trading_constants.ONE, trading_constants.ONE
+        base_value = available_base * reference_price
+        total_value = base_value + available_quote
+        if total_value <= trading_constants.ZERO:
+            return trading_constants.ONE, trading_constants.ONE
+        base_weight = base_value / total_value
+        deviation = base_weight - self.target_base_ratio
+        # normalize so a deviation reaching the furthest possible extreme (all base or all quote,
+        # given the target) maps to a full-strength skew of 1
+        normalizer = (
+            self.target_base_ratio if deviation < trading_constants.ZERO
+            else (trading_constants.ONE - self.target_base_ratio)
+        )
+        if normalizer <= trading_constants.ZERO:
+            return trading_constants.ONE, trading_constants.ONE
+        skew = max(decimal.Decimal("-1"), min(trading_constants.ONE, deviation / normalizer))
+        skew_ratio = self.max_inventory_skew_percent / trading_constants.ONE_HUNDRED
+        bid_scale = trading_constants.ONE - (max(skew, trading_constants.ZERO) * skew_ratio)
+        ask_scale = trading_constants.ONE - (max(-skew, trading_constants.ZERO) * skew_ratio)
+        return bid_scale, ask_scale
+
+    def _is_fill_rate_breaker_active(self, side: trading_enums.TradeOrderSide) -> bool:
+        cooldown_until = self._fill_rate_cooldown_until_by_side.get(side)
+        if cooldown_until is None:
+            return False
+        if self.exchange_manager.exchange.get_exchange_current_time() >= cooldown_until:
+            del self._fill_rate_cooldown_until_by_side[side]
+            return False
+        return True
+
+    def _get_fill_rate_tracker(self, side: trading_enums.TradeOrderSide) -> typing.Optional[SideFillRateTracker]:
+        return (
+            self._buy_fill_rate_tracker if side == trading_enums.TradeOrderSide.BUY
+            else self._sell_fill_rate_tracker
+        )
+
+    def _get_side_target_liquidity(self, side: trading_enums.TradeOrderSide) -> decimal.Decimal:
+        # same "normal size" reference the book itself is configured with: used as the denominator to
+        # decide whether a burst of fills on this side is abnormal, so no separate config is needed
+        raw_total_liquidity = self.symbol_trading_config.get(self.trading_mode.TOTAL_LIQUIDITY_QUOTE_AMOUNT, 0) or 0
+        if raw_total_liquidity:
+            return decimal.Decimal(str(raw_total_liquidity))
+        raw_order_quote_amount = self.symbol_trading_config.get(self.trading_mode.ORDER_QUOTE_AMOUNT, 0) or 0
+        count_key = (
+            self.trading_mode.BIDS_COUNT if side == trading_enums.TradeOrderSide.BUY
+            else self.trading_mode.ASKS_COUNT
+        )
+        count = self.symbol_trading_config.get(count_key, 0) or 0
+        return decimal.Decimal(str(raw_order_quote_amount)) * decimal.Decimal(str(count))
+
+    def _register_fill_for_rate_breaker(
+        self, side: trading_enums.TradeOrderSide, filled_quantity: decimal.Decimal, filled_price: decimal.Decimal
+    ) -> None:
+        tracker = self._get_fill_rate_tracker(side)
+        if tracker is None or filled_quantity <= trading_constants.ZERO or filled_price <= trading_constants.ZERO:
+            return
+        current_time = self.exchange_manager.exchange.get_exchange_current_time()
+        tracker.on_fill(filled_quantity * filled_price, current_time)
+        target_liquidity = self._get_side_target_liquidity(side)
+        if target_liquidity <= trading_constants.ZERO:
+            return
+        filled_in_window = tracker.get_filled_quote_value_in_window(current_time)
+        if filled_in_window > target_liquidity * self.max_fill_rate_multiplier:
+            already_active = self._fill_rate_cooldown_until_by_side.get(side, 0) > current_time
+            self._fill_rate_cooldown_until_by_side[side] = current_time + self.fill_rate_cooldown_seconds
+            if not already_active:
+                self.logger.warning(
+                    f"{self.symbol} fill-rate circuit breaker triggered on {side.value}: filled "
+                    f"{filled_in_window} in the last {tracker.window_in_minutes} minutes, over "
+                    f"{float(self.max_fill_rate_multiplier)}x the {target_liquidity} target liquidity. "
+                    f"Pausing {side.value} quoting for "
+                    f"{self.fill_rate_cooldown_seconds / common_constants.MINUTE_TO_SECONDS} minutes."
+                )
+
+    def _apply_pending_relist(
+        self, order_actions_plan: OrdersUpdatePlan, reference_price: decimal.Decimal, symbol_market: dict
+    ) -> None:
+        if self._pending_relist_base_amount <= trading_constants.ZERO:
+            return
+        create_sell_actions = [
+            action for action in order_actions_plan.order_actions
+            if isinstance(action, CreateOrderAction) and action.order_data.side == trading_enums.TradeOrderSide.SELL
+        ]
+        total_sell_create_amount = sum(
+            (action.order_data.quantity for action in create_sell_actions), trading_constants.ZERO
+        )
+        if total_sell_create_amount >= self._pending_relist_base_amount:
+            # this cycle's normal recompute already covers the recent buy fill(s)
+            self._pending_relist_base_amount = trading_constants.ZERO
+            return
+        shortfall = self._pending_relist_base_amount - total_sell_create_amount
+        if create_sell_actions:
+            closest = min(create_sell_actions, key=lambda action: action.order_data.price)
+            closest.order_data.quantity += shortfall
+        else:
+            relist_price = trading_personal_data.decimal_adapt_price(
+                symbol_market, reference_price * (trading_constants.ONE + self.order_book_distribution.min_spread)
+            )
+            order_actions_plan.order_actions.append(
+                CreateOrderAction(OrderData(trading_enums.TradeOrderSide.SELL, shortfall, relist_price, self.symbol))
+            )
+        self.logger.info(
+            f"Guaranteed relist: bumping/adding an ask by {shortfall} {self.symbol} to cover recent buy "
+            f"fill(s) not yet reflected in the book."
+        )
+        self._pending_relist_base_amount = trading_constants.ZERO
+
     def allocate_entry_ids_for_sell(self, quantity: decimal.Decimal) -> list:
         """
         Pop up to `quantity` (base currency) worth of unmatched buy fills from the FIFO queue.
@@ -1824,16 +2130,27 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             f"{order}"
         )
         order_id = order[trading_enums.ExchangeConstantsOrderColumns.ID.value]
-        if order[trading_enums.ExchangeConstantsOrderColumns.SIDE.value] == trading_enums.TradeOrderSide.BUY.value:
+        side = order[trading_enums.ExchangeConstantsOrderColumns.SIDE.value]
+        filled_quantity = decimal.Decimal(str(order[trading_enums.ExchangeConstantsOrderColumns.FILLED.value]))
+        filled_price = decimal.Decimal(str(order.get(trading_enums.ExchangeConstantsOrderColumns.PRICE.value) or 0))
+        # feed both protections regardless of whether this order was created by this bot: a sweep by
+        # another actor (manually placed orders, another bot on the same account) is exactly the kind
+        # of abnormal activity the fill-rate circuit breaker is meant to catch
+        self._register_fill_for_rate_breaker(
+            trading_enums.TradeOrderSide.BUY if side == trading_enums.TradeOrderSide.BUY.value
+            else trading_enums.TradeOrderSide.SELL,
+            filled_quantity, filled_price,
+        )
+        if side == trading_enums.TradeOrderSide.BUY.value:
             # register_buy_fill_for_pnl_matching itself ignores order_ids this bot didn't create
             # (e.g. manually placed orders on the same account): not gated here since the framework's
             # is_from_bot flag isn't a reliable per-order "did our own strategy create this" signal
             # (it defaults to True for any order update once the bot is running, regardless of origin)
-            self.register_buy_fill_for_pnl_matching(
-                order_id,
-                decimal.Decimal(str(order[trading_enums.ExchangeConstantsOrderColumns.FILLED.value]))
-            )
+            self.register_buy_fill_for_pnl_matching(order_id, filled_quantity)
             await self.save_pnl_matching_state()
+            # guaranteed post-buy relist: this amount must be (at least) covered by an ask before the
+            # next cycle's plan is scheduled, however that plan ends up being computed
+            self._pending_relist_base_amount += filled_quantity
         # sell fills are FIFO-tagged separately, once the trade is recorded (_trade_notification_callback
         # / tag_sell_trade_with_fifo_entry) rather than here on the order-level fill notification
         await self._ensure_market_making_orders(
