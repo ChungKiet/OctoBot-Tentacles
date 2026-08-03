@@ -61,8 +61,10 @@ def _get_mm_config():
     return {
       "asks_count": 5,
       "bids_count": 5,
-      "min_spread": 5,
-      "max_spread": 20,
+      # kept small enough that every rung stays within order_book_distribution's
+      # TARGET_CUMULATED_VOLUME_PERCENT (0.5%) market-depth check band
+      "min_spread": 0.1,
+      "max_spread": 1,
       "reference_exchange": "local",
     }
 
@@ -142,7 +144,7 @@ async def test_handle_market_making_orders_from_no_orders():
         ) as submit_trading_evaluation_mock, mock.patch.object(
             producer, "_get_reference_price", mock.AsyncMock(return_value=price)
         ) as _get_reference_price_mock, mock.patch.object(
-            producer, "_get_daily_volume", mock.Mock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
+            producer, "_get_daily_volume", mock.AsyncMock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
         ) as _get_daily_volume_mock:
             trigger_source = "ref_price"
             # 1. full replace as no order exist
@@ -251,7 +253,7 @@ async def test_handle_market_making_orders_missing_funds_for_buy_orders():
         ) as submit_trading_evaluation_mock, mock.patch.object(
             producer, "_get_reference_price", mock.AsyncMock(return_value=price)
         ) as _get_reference_price_mock, mock.patch.object(
-            producer, "_get_daily_volume", mock.Mock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
+            producer, "_get_daily_volume", mock.AsyncMock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
         ) as _get_daily_volume_mock:
             trigger_source = "ref_price"
             # 1. full replace as no order exist
@@ -422,7 +424,7 @@ async def test_handle_market_making_orders_widens_spread_on_volatility_guard():
         with mock.patch.object(
             producer, "_get_reference_price", mock.AsyncMock(return_value=price)
         ), mock.patch.object(
-            producer, "_get_daily_volume", mock.Mock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
+            producer, "_get_daily_volume", mock.AsyncMock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
         ), mock.patch.object(
             producer, "_is_volatility_guard_triggered", mock.Mock(return_value=True)
         ), mock.patch.object(
@@ -430,8 +432,15 @@ async def test_handle_market_making_orders_widens_spread_on_volatility_guard():
             mock.Mock(side_effect=producer.trading_mode.get_order_book_distribution)
         ) as get_distribution_mock:
             assert await producer._handle_market_making_orders(price, SYMBOL_MARKET, "ref_price", False) is True
+            # inventory skew and the fill-rate breaker are disabled by default (test config doesn't set
+            # max_inventory_skew_percent / max_fill_rate_multiplier): only spread_multiplier is non-neutral
             get_distribution_mock.assert_called_once_with(
-                producer.symbol_trading_config, spread_multiplier=producer.volatility_spread_multiplier
+                producer.symbol_trading_config,
+                spread_multiplier=producer.volatility_spread_multiplier,
+                bid_volume_scale=decimal.Decimal("1"),
+                ask_volume_scale=decimal.Decimal("1"),
+                bids_count_override=None,
+                asks_count_override=None,
             )
 
 
@@ -442,7 +451,7 @@ async def test_handle_market_making_orders_does_not_rebuild_distribution_without
         with mock.patch.object(
             producer, "_get_reference_price", mock.AsyncMock(return_value=price)
         ), mock.patch.object(
-            producer, "_get_daily_volume", mock.Mock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
+            producer, "_get_daily_volume", mock.AsyncMock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
         ), mock.patch.object(
             producer, "_is_volatility_guard_triggered", mock.Mock(return_value=False)
         ), mock.patch.object(
@@ -533,7 +542,7 @@ async def test_cancel_order_action_tracks_own_cancelled_order_id():
         with mock.patch.object(
             producer, "_get_reference_price", mock.AsyncMock(return_value=price)
         ), mock.patch.object(
-            producer, "_get_daily_volume", mock.Mock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
+            producer, "_get_daily_volume", mock.AsyncMock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
         ):
             assert await producer._handle_market_making_orders(price, SYMBOL_MARKET, "ref_price", False) is True
             for _ in range(20):
@@ -1091,3 +1100,352 @@ async def test_save_then_load_pnl_matching_state_round_trips_sell_creation_alloc
             producer._sell_creation_allocations = {}
             await producer.load_pnl_matching_state()
         assert producer._sell_creation_allocations == {"sell-1": [("buy-1", decimal.Decimal("0.5"))]}
+
+
+# --- inventory skew ---
+
+async def test_get_inventory_skew_disabled_by_default():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        # disabled (0) by default: same convention as the volatility guard
+        assert producer.max_inventory_skew_percent == decimal.Decimal("0")
+        assert producer._get_inventory_skew(
+            decimal.Decimal("10"), decimal.Decimal("1000"), decimal.Decimal("1000")
+        ) == (decimal.Decimal("1"), decimal.Decimal("1"))
+
+
+async def test_get_inventory_skew_neutral_at_target_ratio():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.target_base_ratio = decimal.Decimal("0.5")
+        producer.max_inventory_skew_percent = decimal.Decimal("50")
+        # base_value == quote_value == 500: base_weight == 0.5 == target -> no skew
+        bid_scale, ask_scale = producer._get_inventory_skew(
+            decimal.Decimal("0.5"), decimal.Decimal("500"), decimal.Decimal("1000")
+        )
+        assert bid_scale == decimal.Decimal("1")
+        assert ask_scale == decimal.Decimal("1")
+
+
+async def test_get_inventory_skew_shrinks_bids_when_fully_base_heavy():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.target_base_ratio = decimal.Decimal("0.5")
+        producer.max_inventory_skew_percent = decimal.Decimal("50")
+        # all base, no quote: base_weight == 1, at the furthest possible extreme -> full-strength skew
+        bid_scale, ask_scale = producer._get_inventory_skew(
+            decimal.Decimal("10"), decimal.Decimal("0"), decimal.Decimal("1000")
+        )
+        assert ask_scale == decimal.Decimal("1")
+        assert bid_scale == decimal.Decimal("0.5")
+
+
+async def test_get_inventory_skew_shrinks_asks_when_fully_quote_heavy():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.target_base_ratio = decimal.Decimal("0.5")
+        producer.max_inventory_skew_percent = decimal.Decimal("50")
+        # all quote, no base: base_weight == 0, at the furthest possible extreme -> full-strength skew
+        bid_scale, ask_scale = producer._get_inventory_skew(
+            decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1000")
+        )
+        assert bid_scale == decimal.Decimal("1")
+        assert ask_scale == decimal.Decimal("0.5")
+
+
+async def test_get_inventory_skew_partial_deviation_scales_linearly():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.target_base_ratio = decimal.Decimal("0.5")
+        producer.max_inventory_skew_percent = decimal.Decimal("50")
+        # base_value=3000, quote_value=1000 -> base_weight=0.75, deviation=0.25, normalizer=0.5,
+        # skew=0.5 (half-way to the extreme) -> bid_scale shrinks by half of max_inventory_skew_percent
+        bid_scale, ask_scale = producer._get_inventory_skew(
+            decimal.Decimal("3"), decimal.Decimal("1000"), decimal.Decimal("1000")
+        )
+        assert bid_scale == decimal.Decimal("0.75")
+        assert ask_scale == decimal.Decimal("1")
+
+
+async def test_get_inventory_skew_no_op_with_zero_reference_price():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.max_inventory_skew_percent = decimal.Decimal("50")
+        assert producer._get_inventory_skew(
+            decimal.Decimal("1"), decimal.Decimal("1"), decimal.Decimal("0")
+        ) == (decimal.Decimal("1"), decimal.Decimal("1"))
+
+
+async def test_handle_market_making_orders_applies_inventory_skew():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        price = decimal.Decimal(1000)
+        producer.target_base_ratio = decimal.Decimal("0.5")
+        producer.max_inventory_skew_percent = decimal.Decimal("50")
+        with mock.patch.object(
+            producer, "_get_reference_price", mock.AsyncMock(return_value=price)
+        ), mock.patch.object(
+            producer, "_get_daily_volume", mock.AsyncMock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
+        ), mock.patch.object(
+            producer.trading_mode, "get_order_book_distribution",
+            mock.Mock(side_effect=producer.trading_mode.get_order_book_distribution)
+        ) as get_distribution_mock:
+            assert await producer._handle_market_making_orders(price, SYMBOL_MARKET, "ref_price", False) is True
+            # test portfolio holds 10 BTC / 1000 USDT: base-heavy -> bids should shrink, asks untouched
+            bid_scale, ask_scale = producer._get_inventory_skew(
+                decimal.Decimal("10"), decimal.Decimal("1000"), price
+            )
+            get_distribution_mock.assert_called_once_with(
+                producer.symbol_trading_config,
+                spread_multiplier=decimal.Decimal("1"),
+                bid_volume_scale=bid_scale,
+                ask_volume_scale=ask_scale,
+                bids_count_override=None,
+                asks_count_override=None,
+            )
+            assert bid_scale < decimal.Decimal("1")
+            assert ask_scale == decimal.Decimal("1")
+
+
+# --- guaranteed post-buy relist ---
+
+def _make_create_sell_action(price, quantity, symbol="BTC/USDT"):
+    return market_making_trading.CreateOrderAction(
+        market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.SELL,
+            quantity=quantity,
+            price=decimal.Decimal(str(price)),
+            symbol=symbol,
+        )
+    )
+
+
+async def test_apply_pending_relist_no_op_when_nothing_pending():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        plan = market_making_trading.OrdersUpdatePlan()
+        producer._apply_pending_relist(plan, decimal.Decimal("1000"), SYMBOL_MARKET)
+        assert plan.order_actions == []
+        assert producer._pending_relist_base_amount == decimal.Decimal("0")
+
+
+async def test_apply_pending_relist_already_covered_by_recompute():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer._pending_relist_base_amount = decimal.Decimal("1")
+        sell_action = _make_create_sell_action("1010", decimal.Decimal("2"))
+        plan = market_making_trading.OrdersUpdatePlan([sell_action])
+        producer._apply_pending_relist(plan, decimal.Decimal("1000"), SYMBOL_MARKET)
+        # already >= the pending amount: left untouched
+        assert sell_action.order_data.quantity == decimal.Decimal("2")
+        assert len(plan.order_actions) == 1
+        assert producer._pending_relist_base_amount == decimal.Decimal("0")
+
+
+async def test_apply_pending_relist_bumps_closest_ask_on_shortfall():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer._pending_relist_base_amount = decimal.Decimal("5")
+        closer_sell = _make_create_sell_action("1010", decimal.Decimal("1"))
+        farther_sell = _make_create_sell_action("1020", decimal.Decimal("1"))
+        plan = market_making_trading.OrdersUpdatePlan([farther_sell, closer_sell])
+        producer._apply_pending_relist(plan, decimal.Decimal("1000"), SYMBOL_MARKET)
+        # shortfall = 5 - (1 + 1) = 3, added to the closest-priced (lowest price) sell create action
+        assert closer_sell.order_data.quantity == decimal.Decimal("4")
+        assert farther_sell.order_data.quantity == decimal.Decimal("1")
+        assert producer._pending_relist_base_amount == decimal.Decimal("0")
+
+
+async def test_apply_pending_relist_adds_new_ask_when_none_exist():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer._pending_relist_base_amount = decimal.Decimal("3")
+        plan = market_making_trading.OrdersUpdatePlan()
+        producer._apply_pending_relist(plan, decimal.Decimal("1000"), SYMBOL_MARKET)
+        assert len(plan.order_actions) == 1
+        action = plan.order_actions[0]
+        assert isinstance(action, market_making_trading.CreateOrderAction)
+        assert action.order_data.side == trading_enums.TradeOrderSide.SELL
+        assert action.order_data.quantity == decimal.Decimal("3")
+        # priced just above reference price by the configured min_spread
+        assert float(action.order_data.price) == pytest.approx(
+            float(decimal.Decimal("1000") * (decimal.Decimal("1") + producer.order_book_distribution.min_spread))
+        )
+        assert producer._pending_relist_base_amount == decimal.Decimal("0")
+
+
+async def test_order_filled_callback_buy_sets_pending_relist_amount():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        with mock.patch.object(producer, "_ensure_market_making_orders", mock.AsyncMock()):
+            order = _make_filled_order_notification(
+                trading_enums.TradeOrderSide.BUY.value, order_id="buy-1", filled="1.5"
+            )
+            order[trading_enums.ExchangeConstantsOrderColumns.PRICE.value] = "1000"
+            await producer.order_filled_callback(order)
+        assert producer._pending_relist_base_amount == decimal.Decimal("1.5")
+
+
+async def test_order_filled_callback_sell_does_not_set_pending_relist_amount():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        with mock.patch.object(producer, "_ensure_market_making_orders", mock.AsyncMock()):
+            order = _make_filled_order_notification(
+                trading_enums.TradeOrderSide.SELL.value, order_id="sell-1", filled="1.5"
+            )
+            order[trading_enums.ExchangeConstantsOrderColumns.PRICE.value] = "1000"
+            await producer.order_filled_callback(order)
+        assert producer._pending_relist_base_amount == decimal.Decimal("0")
+
+
+async def test_order_filled_callback_missing_price_does_not_raise():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.register_own_buy_order("buy-1")
+        with mock.patch.object(producer, "_ensure_market_making_orders", mock.AsyncMock()):
+            # no PRICE key at all: must not raise (defensive .get, not direct indexing)
+            order = _make_filled_order_notification(
+                trading_enums.TradeOrderSide.BUY.value, order_id="buy-1", filled="1.5"
+            )
+            await producer.order_filled_callback(order)
+        assert producer._pending_relist_base_amount == decimal.Decimal("1.5")
+
+
+# --- fill-rate circuit breaker ---
+
+async def test_side_fill_rate_tracker_accumulates_within_window():
+    tracker = market_making_trading.SideFillRateTracker(window_in_minutes=5)
+    t0 = 1_000_000.0
+    tracker.on_fill(decimal.Decimal("100"), t0)
+    tracker.on_fill(decimal.Decimal("50"), t0 + 10)
+    assert tracker.get_filled_quote_value_in_window(t0 + 10) == decimal.Decimal("150")
+
+
+async def test_side_fill_rate_tracker_evicts_old_buckets_outside_window():
+    tracker = market_making_trading.SideFillRateTracker(window_in_minutes=5)
+    t0 = 1_000_000.0
+    tracker.on_fill(decimal.Decimal("100"), t0)
+    # 10 minutes later: outside the 5 minute window
+    later = t0 + 10 * 60
+    tracker.on_fill(decimal.Decimal("30"), later)
+    assert tracker.get_filled_quote_value_in_window(later) == decimal.Decimal("30")
+
+
+async def test_register_fill_for_rate_breaker_disabled_by_default():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        # disabled (0) by default: same convention as the volatility guard / inventory skew
+        assert producer.max_fill_rate_multiplier == decimal.Decimal("0")
+        assert producer._buy_fill_rate_tracker is None
+        producer._register_fill_for_rate_breaker(
+            trading_enums.TradeOrderSide.BUY, decimal.Decimal("1000"), decimal.Decimal("1000")
+        )
+        assert producer._is_fill_rate_breaker_active(trading_enums.TradeOrderSide.BUY) is False
+
+
+async def test_register_fill_for_rate_breaker_triggers_on_burst():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.max_fill_rate_multiplier = decimal.Decimal("3")
+        producer.fill_rate_cooldown_seconds = 900
+        producer._buy_fill_rate_tracker = market_making_trading.SideFillRateTracker(5)
+        producer._sell_fill_rate_tracker = market_making_trading.SideFillRateTracker(5)
+        producer.symbol_trading_config[producer.trading_mode.TOTAL_LIQUIDITY_QUOTE_AMOUNT] = 100
+        assert producer._get_side_target_liquidity(trading_enums.TradeOrderSide.BUY) == decimal.Decimal("100")
+        assert producer._is_fill_rate_breaker_active(trading_enums.TradeOrderSide.BUY) is False
+        # one big fill: 400 filled quote value > 3x the 100 target liquidity
+        producer._register_fill_for_rate_breaker(
+            trading_enums.TradeOrderSide.BUY, decimal.Decimal("4"), decimal.Decimal("100")
+        )
+        assert producer._is_fill_rate_breaker_active(trading_enums.TradeOrderSide.BUY) is True
+        # the other side is unaffected
+        assert producer._is_fill_rate_breaker_active(trading_enums.TradeOrderSide.SELL) is False
+
+
+async def test_register_fill_for_rate_breaker_does_not_trigger_below_threshold():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.max_fill_rate_multiplier = decimal.Decimal("3")
+        producer._buy_fill_rate_tracker = market_making_trading.SideFillRateTracker(5)
+        producer.symbol_trading_config[producer.trading_mode.TOTAL_LIQUIDITY_QUOTE_AMOUNT] = 100
+        # 200 filled quote value: below the 300 (3x100) threshold
+        producer._register_fill_for_rate_breaker(
+            trading_enums.TradeOrderSide.BUY, decimal.Decimal("2"), decimal.Decimal("100")
+        )
+        assert producer._is_fill_rate_breaker_active(trading_enums.TradeOrderSide.BUY) is False
+
+
+async def test_fill_rate_breaker_cooldown_expires():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        current_time = exchange_manager.exchange.get_exchange_current_time()
+        side = trading_enums.TradeOrderSide.BUY
+        producer._fill_rate_cooldown_until_by_side[side] = current_time - 1
+        assert producer._is_fill_rate_breaker_active(side) is False
+        # expired entries are cleaned up, not just reported inactive
+        assert side not in producer._fill_rate_cooldown_until_by_side
+
+        producer._fill_rate_cooldown_until_by_side[side] = current_time + 10_000
+        assert producer._is_fill_rate_breaker_active(side) is True
+
+
+async def test_handle_market_making_orders_pauses_side_on_fill_rate_breaker():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        price = decimal.Decimal(1000)
+        producer._fill_rate_cooldown_until_by_side[trading_enums.TradeOrderSide.BUY] = (
+            exchange_manager.exchange.get_exchange_current_time() + 10_000
+        )
+        with mock.patch.object(
+            producer, "_get_reference_price", mock.AsyncMock(return_value=price)
+        ), mock.patch.object(
+            producer, "_get_daily_volume", mock.AsyncMock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
+        ), mock.patch.object(
+            producer.trading_mode, "get_order_book_distribution",
+            mock.Mock(side_effect=producer.trading_mode.get_order_book_distribution)
+        ) as get_distribution_mock:
+            assert await producer._handle_market_making_orders(price, SYMBOL_MARKET, "ref_price", False) is True
+            get_distribution_mock.assert_called_once_with(
+                producer.symbol_trading_config,
+                spread_multiplier=decimal.Decimal("1"),
+                bid_volume_scale=decimal.Decimal("1"),
+                ask_volume_scale=decimal.Decimal("1"),
+                bids_count_override=0,
+                asks_count_override=None,
+            )
+            for _ in range(20):
+                await asyncio_tools.wait_asyncio_next_cycle()
+            open_orders = exchange_manager.exchange_personal_data.orders_manager.get_open_orders(symbol)
+            # bids are paused: only asks got created
+            assert open_orders
+            assert all(o.side == trading_enums.TradeOrderSide.SELL for o in open_orders)
+
+
+async def test_handle_market_making_orders_cancels_existing_orders_when_breaker_triggers():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        price = decimal.Decimal(1000)
+        with mock.patch.object(
+            producer, "_get_reference_price", mock.AsyncMock(return_value=price)
+        ), mock.patch.object(
+            producer, "_get_daily_volume", mock.AsyncMock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
+        ):
+            assert await producer._handle_market_making_orders(price, SYMBOL_MARKET, "ref_price", False) is True
+            for _ in range(20):
+                await asyncio_tools.wait_asyncio_next_cycle()
+            open_orders = exchange_manager.exchange_personal_data.orders_manager.get_open_orders(symbol)
+            buy_orders = [o for o in open_orders if o.side == trading_enums.TradeOrderSide.BUY]
+            assert len(buy_orders) == 5
+
+            # now trigger the breaker on BUY
+            producer._fill_rate_cooldown_until_by_side[trading_enums.TradeOrderSide.BUY] = (
+                exchange_manager.exchange.get_exchange_current_time() + 10_000
+            )
+            assert await producer._handle_market_making_orders(price, SYMBOL_MARKET, "ref_price_2", False) is True
+            for _ in range(20):
+                await asyncio_tools.wait_asyncio_next_cycle()
+            open_orders = exchange_manager.exchange_personal_data.orders_manager.get_open_orders(symbol)
+            # all previously-open buy orders got cancelled; only sells remain
+            assert open_orders
+            assert all(o.side == trading_enums.TradeOrderSide.SELL for o in open_orders)
