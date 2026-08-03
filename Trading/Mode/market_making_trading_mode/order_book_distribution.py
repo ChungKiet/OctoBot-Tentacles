@@ -97,6 +97,8 @@ class OrderBookDistribution:
         order_quote_amount: typing.Optional[decimal.Decimal] = None,
         total_liquidity_quote_amount: typing.Optional[decimal.Decimal] = None,
         direction: typing.Union[DECREASING, INCREASING, RANDOM] = DECREASING,
+        bid_volume_scale: decimal.Decimal = trading_constants.ONE,
+        ask_volume_scale: decimal.Decimal = trading_constants.ONE,
     ):
         self.min_spread: decimal.Decimal = min_spread
         self.max_spread: decimal.Decimal = max_spread
@@ -108,6 +110,12 @@ class OrderBookDistribution:
         self.shape_multiplier: decimal.Decimal = (
             INCREASING_SHAPE_MULTIPLIER if direction == INCREASING else trading_constants.ONE
         )
+        # inventory-skew scale factors (see MarketMakingTradingModeProducer._get_inventory_skew):
+        # shrink the side of the book that would grow an already-too-large inventory imbalance.
+        # Applied in _get_ideal_total_volume_to_use so it consistently affects both the incremental
+        # "swap a few orders" path and the full book replace path.
+        self.bid_volume_scale: decimal.Decimal = bid_volume_scale
+        self.ask_volume_scale: decimal.Decimal = ask_volume_scale
 
         self.bids: list[BookOrderData] = []
         self.asks: list[BookOrderData] = []
@@ -119,6 +127,9 @@ class OrderBookDistribution:
         orders_count, start_price, end_price, reference_volume, available_funds = self._get_sided_orders_details(
             side, reference_price, daily_base_volume, daily_quote_volume, None, None, []
         )
+        if orders_count <= 0:
+            # side is paused (see MarketMakingTradingModeProducer's fill-rate circuit breaker)
+            return trading_constants.ZERO
 
         # order prices are sorted from the inside out of the order book (closest to the price first)
         order_prices = self._get_order_prices(start_price, end_price, orders_count)
@@ -135,12 +146,15 @@ class OrderBookDistribution:
         available_base: typing.Optional[decimal.Decimal] = None,
         available_quote: typing.Optional[decimal.Decimal] = None,
     ):
-        self.bids = self._get_target_orders(
+        # a count of 0 means this side is paused (see MarketMakingTradingModeProducer's fill-rate
+        # circuit breaker): _get_order_prices() can't handle a 0 orders_count, so short-circuit here
+        # instead of going through the normal per-side computation.
+        self.bids = [] if self.bids_count <= 0 else self._get_target_orders(
             trading_enums.TradeOrderSide.BUY, reference_price,
             daily_base_volume, daily_quote_volume, available_base, available_quote,
             symbol_market
         )
-        self.asks = self._get_target_orders(
+        self.asks = [] if self.asks_count <= 0 else self._get_target_orders(
             trading_enums.TradeOrderSide.SELL, reference_price,
             daily_base_volume, daily_quote_volume, available_base, available_quote,
             symbol_market
@@ -270,6 +284,10 @@ class OrderBookDistribution:
             [o for o in orders if o.side == side], True
         )
         ideal_orders_count = self.bids_count if side == trading_enums.TradeOrderSide.BUY else self.asks_count
+        if ideal_orders_count <= 0:
+            # side is paused (see MarketMakingTradingModeProducer's fill-rate circuit breaker): any
+            # remaining order on this side is maximally distant from the (empty) ideal book
+            return 1 if closer_to_further_real_orders else 0
         if not closer_to_further_real_orders:
             if ideal_orders_count > 0:
                 self.get_logger().info(
@@ -548,6 +566,10 @@ class OrderBookDistribution:
         reference_volume: decimal.Decimal,
         side: trading_enums.TradeOrderSide
     ) -> list[BookOrderData]:
+        if (self.bids_count if side == trading_enums.TradeOrderSide.BUY else self.asks_count) <= 0:
+            # side is paused (see MarketMakingTradingModeProducer's fill-rate circuit breaker): no
+            # orders should be inferred/kept on this side, whatever the existing/outdated orders are
+            return []
         if not existing_orders and not outdated_orders:
             # nothing to adapt: return ideal orders
             return self.bids if side == trading_enums.TradeOrderSide.BUY else self.asks
@@ -791,6 +813,7 @@ class OrderBookDistribution:
         until_depth_threshold_only: bool,
         daily_trading_volume_percent=DAILY_TRADING_VOLUME_PERCENT
     ) -> decimal.Decimal:
+        volume_scale = self.bid_volume_scale if side == trading_enums.TradeOrderSide.BUY else self.ask_volume_scale
         if self.order_quote_amount is not None:
             orders_count = decimal.Decimal(str(
                 self.bids_count if side == trading_enums.TradeOrderSide.BUY else self.asks_count
@@ -805,14 +828,17 @@ class OrderBookDistribution:
                     )
                 )
             if side == trading_enums.TradeOrderSide.BUY:
-                return self.order_quote_amount * orders_count
-            return (self.order_quote_amount / reference_price * orders_count) if reference_price else trading_constants.ZERO
+                return self.order_quote_amount * orders_count * volume_scale
+            return (
+                (self.order_quote_amount / reference_price * orders_count * volume_scale)
+                if reference_price else trading_constants.ZERO
+            )
         if self.total_liquidity_quote_amount is not None:
             # total $ liquidity budget to spread across this side's orders (shaped by self.direction)
             if side == trading_enums.TradeOrderSide.BUY:
-                return self.total_liquidity_quote_amount
+                return self.total_liquidity_quote_amount * volume_scale
             return (
-                self.total_liquidity_quote_amount / reference_price
+                self.total_liquidity_quote_amount / reference_price * volume_scale
             ) if reference_price else trading_constants.ZERO
         # ideal volume contains daily_trading_volume_percent of daily_volume
         # within the first target_cumulated_volume_percent of the order book
@@ -821,7 +847,7 @@ class OrderBookDistribution:
         )
         if until_depth_threshold_only:
             self.get_logger().info(f"{target_before_threshold_volume=} {daily_trading_volume_percent=}")
-            return target_before_threshold_volume
+            return target_before_threshold_volume * volume_scale
         counted_orders = len(self._get_market_depth_order_amounts([
             BookOrderData(price, trading_constants.ZERO, side)
             for price in order_prices
@@ -850,7 +876,7 @@ class OrderBookDistribution:
             target_before_threshold_volume / percent_volume_before_threshold * trading_constants.ONE_HUNDRED
         )
         # keep up to 10 decimals to avoid floating point precision issues due to percent ratios
-        return _quantize_decimal(ideal_total_volume)
+        return _quantize_decimal(ideal_total_volume) * volume_scale
 
     @classmethod
     def get_logger(cls):
