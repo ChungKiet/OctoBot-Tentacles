@@ -31,6 +31,7 @@ import octobot_trading.exchange_channel as exchanges_channel
 import octobot_trading.enums as trading_enums
 import octobot_trading.exchanges as exchanges
 import tentacles.Trading.Mode.market_making_trading_mode.market_making_trading as market_making_trading
+import tentacles.Trading.Mode.market_making_trading_mode.order_book_distribution as order_book_distribution
 
 import tests.test_utils.config as test_utils_config
 import tests.test_utils.test_exchanges as test_exchanges
@@ -1449,3 +1450,106 @@ async def test_handle_market_making_orders_cancels_existing_orders_when_breaker_
             # all previously-open buy orders got cancelled; only sells remain
             assert open_orders
             assert all(o.side == trading_enums.TradeOrderSide.SELL for o in open_orders)
+
+
+# --- cap ideal orders to available funds (guaranteed-relist edge case fix) ---
+
+def _make_book_order(side, price, amount):
+    return order_book_distribution.BookOrderData(
+        price=decimal.Decimal(str(price)), amount=decimal.Decimal(str(amount)), side=side
+    )
+
+
+async def test_cap_ideal_orders_keeps_full_size_when_within_budget():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        asks = [
+            _make_book_order(trading_enums.TradeOrderSide.SELL, "1000", "1"),
+            _make_book_order(trading_enums.TradeOrderSide.SELL, "1010", "1"),
+        ]
+        producer._cap_ideal_orders_to_available_funds(
+            asks, available_base=decimal.Decimal("5"), available_quote=decimal.Decimal("0")
+        )
+        assert [a.amount for a in asks] == [decimal.Decimal("1"), decimal.Decimal("1")]
+
+
+async def test_cap_ideal_orders_clips_the_order_that_exceeds_available_and_zeroes_the_rest():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        # this is exactly the bug scenario: 3 asks each individually sized above what's actually
+        # held (973.77 available, each ask wants 974.42) -- previously all 3 got rejected by the
+        # exchange, leaving the just-bought inventory completely unlisted
+        asks = [
+            _make_book_order(trading_enums.TradeOrderSide.SELL, "0.2057", "974.42"),
+            _make_book_order(trading_enums.TradeOrderSide.SELL, "0.2065", "974.42"),
+            _make_book_order(trading_enums.TradeOrderSide.SELL, "0.2073", "974.42"),
+        ]
+        producer._cap_ideal_orders_to_available_funds(
+            asks, available_base=decimal.Decimal("973.77"), available_quote=decimal.Decimal("0")
+        )
+        # closest-to-price ask is clipped down to exactly what's available instead of being rejected
+        assert asks[0].amount == decimal.Decimal("973.77")
+        # anything beyond available funds is zeroed rather than sent to the exchange to be rejected
+        assert asks[1].amount == decimal.Decimal("0")
+        assert asks[2].amount == decimal.Decimal("0")
+
+
+async def test_cap_ideal_orders_fits_several_orders_within_budget():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        asks = [
+            _make_book_order(trading_enums.TradeOrderSide.SELL, "1000", "2"),
+            _make_book_order(trading_enums.TradeOrderSide.SELL, "1010", "2"),
+            _make_book_order(trading_enums.TradeOrderSide.SELL, "1020", "2"),
+        ]
+        # enough for the first 2 asks in full (4) plus half of the 3rd (1 of 2)
+        producer._cap_ideal_orders_to_available_funds(
+            asks, available_base=decimal.Decimal("5"), available_quote=decimal.Decimal("0")
+        )
+        assert asks[0].amount == decimal.Decimal("2")
+        assert asks[1].amount == decimal.Decimal("2")
+        assert asks[2].amount == decimal.Decimal("1")
+
+
+async def test_cap_ideal_orders_caps_buy_side_using_quote_and_price():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        bids = [
+            _make_book_order(trading_enums.TradeOrderSide.BUY, "1000", "1"),
+            _make_book_order(trading_enums.TradeOrderSide.BUY, "990", "1"),
+        ]
+        # only 500 USDT available: first bid (cost 1000) doesn't fully fit, clipped to 500/1000 = 0.5
+        producer._cap_ideal_orders_to_available_funds(
+            bids, available_base=decimal.Decimal("0"), available_quote=decimal.Decimal("500")
+        )
+        assert bids[0].amount == decimal.Decimal("0.5")
+        assert bids[1].amount == decimal.Decimal("0")
+
+
+async def test_cap_ideal_orders_zero_available_zeroes_everything():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        asks = [_make_book_order(trading_enums.TradeOrderSide.SELL, "1000", "1")]
+        producer._cap_ideal_orders_to_available_funds(
+            asks, available_base=decimal.Decimal("0"), available_quote=decimal.Decimal("0")
+        )
+        assert asks[0].amount == decimal.Decimal("0")
+
+
+async def test_handle_market_making_orders_caps_missing_all_asks_to_available_base():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol, additional_portfolio={"BTC": 0}) as (producer, consumer, exchange_manager):
+        price = decimal.Decimal(1000)
+        with mock.patch.object(
+            producer, "_get_reference_price", mock.AsyncMock(return_value=price)
+        ), mock.patch.object(
+            producer, "_get_daily_volume", mock.AsyncMock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
+        ):
+            # no BTC at all: bids can be created (using USDT), but every ask should get capped to 0
+            # instead of being sent to the exchange and rejected
+            assert await producer._handle_market_making_orders(price, SYMBOL_MARKET, "ref_price", False) is True
+            for _ in range(20):
+                await asyncio_tools.wait_asyncio_next_cycle()
+        open_orders = exchange_manager.exchange_personal_data.orders_manager.get_open_orders(symbol)
+        assert open_orders
+        assert all(o.side == trading_enums.TradeOrderSide.BUY for o in open_orders)

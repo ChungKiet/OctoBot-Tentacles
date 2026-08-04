@@ -1270,6 +1270,15 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             elif isinstance(err, order_book_distribution.MissingAllBids):
                 orders = ideal_distribution.bids
                 missing_all_orders_sides.append(trading_enums.TradeOrderSide.BUY)
+            # ideal_distribution.asks/bids are sized straight from configured order_quote_amount /
+            # total_liquidity_quote_amount targets, independent of what's actually held (unlike the
+            # normal incremental-swap path, which already caps via _get_total_volume_to_use): a
+            # rebuild triggered right after a big fill (e.g. this exact side going from 0 open orders
+            # to needing a full rebuild) can target every rung at "however much the reference price
+            # says that budget buys", which can each individually exceed what was actually just
+            # bought/held, causing every single order on that side to be rejected by the exchange and
+            # leaving the fill's inventory completely unlisted. Clip them to what's actually available.
+            self._cap_ideal_orders_to_available_funds(orders, available_base, available_quote)
             # no open order but can create some if the total amount of orders is > 0
             # => means we have the funds to create those orders, we should create them
             self.logger.info(
@@ -1784,6 +1793,40 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
                     f"Pausing {side.value} quoting for "
                     f"{self.fill_rate_cooldown_seconds / common_constants.MINUTE_TO_SECONDS} minutes."
                 )
+
+    def _cap_ideal_orders_to_available_funds(
+        self,
+        orders: list[order_book_distribution.BookOrderData],
+        available_base: decimal.Decimal,
+        available_quote: decimal.Decimal,
+    ) -> None:
+        """
+        Clips BookOrderData.amount in place, per side, so a side's orders (closest to price first,
+        matching their existing order) never collectively require more than what's actually
+        available: orders are kept at full size until the available budget for that side runs out,
+        the order that would exceed it is shrunk to fit exactly, and anything further out is zeroed.
+        Mutates `orders` (both list entries are BookOrderData instances shared with
+        ideal_distribution.bids/asks) so this also takes effect wherever else that same
+        ideal_distribution is used this cycle (e.g. _get_replace_full_book_plan).
+        """
+        for side, available in (
+            (trading_enums.TradeOrderSide.BUY, available_quote),
+            (trading_enums.TradeOrderSide.SELL, available_base),
+        ):
+            remaining = max(available, trading_constants.ZERO)
+            for order in orders:
+                if order.side != side:
+                    continue
+                cost = order.amount * order.price if side == trading_enums.TradeOrderSide.BUY else order.amount
+                if cost <= remaining:
+                    remaining -= cost
+                elif remaining > trading_constants.ZERO:
+                    order.amount = (
+                        remaining / order.price if side == trading_enums.TradeOrderSide.BUY else remaining
+                    )
+                    remaining = trading_constants.ZERO
+                else:
+                    order.amount = trading_constants.ZERO
 
     def _apply_pending_relist(
         self, order_actions_plan: OrdersUpdatePlan, reference_price: decimal.Decimal, symbol_market: dict
