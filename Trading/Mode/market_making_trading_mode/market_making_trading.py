@@ -132,6 +132,35 @@ class SideFillRateTracker:
         )
 
 
+@dataclasses.dataclass
+class _ReferencePriceSample:
+    timestamp: float
+    price: decimal.Decimal
+
+
+class ReferencePriceSmoother:
+    """
+    Rolling-window median of the raw reference price. A pump-and-dump sweep produces a burst of
+    extreme prints that a single-tick reference price would immediately chase (quoting right into the
+    spike); the median of the window is outvoted by the surrounding, unmanipulated samples instead, so
+    quoting lags behind a brief spike/dump rather than reacting to it directly.
+    """
+
+    def __init__(self, window_seconds: float):
+        self.window_seconds: float = window_seconds
+        self._samples: list[_ReferencePriceSample] = []
+
+    def on_new_price(self, price: decimal.Decimal, current_time: float) -> decimal.Decimal:
+        self._samples.append(_ReferencePriceSample(current_time, price))
+        oldest_allowed = current_time - self.window_seconds
+        self._samples = [s for s in self._samples if s.timestamp >= oldest_allowed]
+        sorted_prices = sorted(s.price for s in self._samples)
+        mid = len(sorted_prices) // 2
+        if len(sorted_prices) % 2:
+            return sorted_prices[mid]
+        return (sorted_prices[mid - 1] + sorted_prices[mid]) / decimal.Decimal("2")
+
+
 class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
     REQUIRE_TRADES_HISTORY = False   # set True when this trading mode needs the trade history to operate
     SUPPORTS_INITIAL_PORTFOLIO_OPTIMIZATION = False  # set True when self._optimize_initial_portfolio is implemented
@@ -156,6 +185,7 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
     FILL_RATE_WINDOW_MINUTES = "fill_rate_window_minutes"
     MAX_FILL_RATE_MULTIPLIER = "max_fill_rate_multiplier"
     FILL_RATE_COOLDOWN_MINUTES = "fill_rate_cooldown_minutes"
+    REFERENCE_PRICE_SMOOTHING_WINDOW_SECONDS = "reference_price_smoothing_window_seconds"
     LOCAL_EXCHANGE_PRICE = "local"
 
     MIN_SPREAD_DESC = "Min spread %: Percentage of the current price to use as bid-ask spread."
@@ -231,6 +261,12 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
         "Fill rate cooldown (minutes): once the fill-rate circuit breaker triggers on a side, how long "
         "that side stays paused (no new orders, existing orders on that side cancelled) before "
         "resuming normal quoting."
+    )
+    REFERENCE_PRICE_SMOOTHING_WINDOW_SECONDS_DESC = (
+        "Reference price smoothing window (seconds): when set, the reference price used for quoting is "
+        "the rolling median of raw prices observed over this window instead of the latest single tick. "
+        "Smooths out a brief spike/dump (e.g. a pump-and-dump sweep) so the whole book doesn't chase a "
+        "single manipulated print. Set to 0 to disable and use the latest tick directly."
     )
 
     def init_user_inputs(self, inputs: dict) -> None:
@@ -326,6 +362,11 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
         self.UI.user_input(
             self.FILL_RATE_COOLDOWN_MINUTES, commons_enums.UserInputTypes.FLOAT, 15, inputs,
             min_val=0, title=self.FILL_RATE_COOLDOWN_MINUTES_DESC,
+        )
+        self.UI.user_input(
+            # disabled (0) by default: see MAX_INVENTORY_SKEW_PERCENT above
+            self.REFERENCE_PRICE_SMOOTHING_WINDOW_SECONDS, commons_enums.UserInputTypes.FLOAT, 0, inputs,
+            min_val=0, title=self.REFERENCE_PRICE_SMOOTHING_WINDOW_SECONDS_DESC,
         )
 
     def get_current_state(self) -> (str, float):
@@ -782,6 +823,10 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self._fill_rate_cooldown_until_by_side: dict[trading_enums.TradeOrderSide, float] = {}
         self._last_fill_rate_breaker_log_at: float = 0
 
+        # reference price smoothing: replaces the latest raw tick with a rolling median so a brief
+        # pump/dump spike doesn't immediately drag the whole book with it
+        self._reference_price_smoother: typing.Optional[ReferencePriceSmoother] = None
+
         self.symbol_trading_config: dict = None
         self.healthy = False
         self.is_first_execution: bool = True
@@ -896,6 +941,13 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         else:
             self._buy_fill_rate_tracker = None
             self._sell_fill_rate_tracker = None
+        reference_price_smoothing_window_seconds = float(
+            self.symbol_trading_config.get(self.trading_mode.REFERENCE_PRICE_SMOOTHING_WINDOW_SECONDS, 0) or 0
+        )
+        self._reference_price_smoother = (
+            ReferencePriceSmoother(reference_price_smoothing_window_seconds)
+            if reference_price_smoothing_window_seconds > 0 else None
+        )
         if len(self.exchange_manager.exchange_config.traded_symbols) > 1:
             error = (
                 f"Multiple trading pair is not supported on {self.trading_mode.get_name()}. "
@@ -2323,4 +2375,8 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
                     price = decimal.Decimal(str(last))
             except Exception:
                 pass
+        if self._reference_price_smoother is not None and price > trading_constants.ZERO:
+            price = self._reference_price_smoother.on_new_price(
+                price, self.exchange_manager.exchange.get_exchange_current_time()
+            )
         return price
