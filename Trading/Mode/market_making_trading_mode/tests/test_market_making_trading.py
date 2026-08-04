@@ -1553,3 +1553,76 @@ async def test_handle_market_making_orders_caps_missing_all_asks_to_available_ba
         open_orders = exchange_manager.exchange_personal_data.orders_manager.get_open_orders(symbol)
         assert open_orders
         assert all(o.side == trading_enums.TradeOrderSide.BUY for o in open_orders)
+
+
+# --- reference price smoothing ---
+
+def test_reference_price_smoother_median_odd_sample_count():
+    smoother = market_making_trading.ReferencePriceSmoother(window_seconds=60)
+    t0 = 1_000_000.0
+    smoother.on_new_price(decimal.Decimal("100"), t0)
+    smoother.on_new_price(decimal.Decimal("110"), t0 + 1)
+    result = smoother.on_new_price(decimal.Decimal("105"), t0 + 2)
+    assert result == decimal.Decimal("105")
+
+
+def test_reference_price_smoother_median_even_sample_count():
+    smoother = market_making_trading.ReferencePriceSmoother(window_seconds=60)
+    t0 = 1_000_000.0
+    smoother.on_new_price(decimal.Decimal("100"), t0)
+    result = smoother.on_new_price(decimal.Decimal("110"), t0 + 1)
+    # even count: average of the 2 middle (here: only) values
+    assert result == decimal.Decimal("105")
+
+
+def test_reference_price_smoother_outvotes_a_single_spike():
+    smoother = market_making_trading.ReferencePriceSmoother(window_seconds=60)
+    t0 = 1_000_000.0
+    smoother.on_new_price(decimal.Decimal("100"), t0)
+    smoother.on_new_price(decimal.Decimal("100"), t0 + 1)
+    # a pump-style spike: single extreme print shouldn't drag the median far
+    result = smoother.on_new_price(decimal.Decimal("200"), t0 + 2)
+    assert result == decimal.Decimal("100")
+
+
+def test_reference_price_smoother_evicts_samples_outside_window():
+    smoother = market_making_trading.ReferencePriceSmoother(window_seconds=60)
+    t0 = 1_000_000.0
+    smoother.on_new_price(decimal.Decimal("100"), t0)
+    # 61s later: the first (spike-causing) sample should already be evicted
+    result = smoother.on_new_price(decimal.Decimal("300"), t0 + 61)
+    assert result == decimal.Decimal("300")
+
+
+async def test_reference_price_smoothing_disabled_by_default():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        # disabled (None) by default: same convention as the volatility guard / inventory skew
+        assert producer._reference_price_smoother is None
+
+
+async def test_get_reference_price_uses_smoothed_median_when_enabled():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer._reference_price_smoother = market_making_trading.ReferencePriceSmoother(window_seconds=3600)
+        # bypass the multi-exchange registration/lookup plumbing (exercised by
+        # test_register_on_reference_exchanges_if_required already) to isolate the smoothing behavior
+        prices = [decimal.Decimal("1000"), decimal.Decimal("1000"), decimal.Decimal("2000")]
+        with mock.patch.object(
+            producer, "_register_on_reference_exchanges_if_required", mock.AsyncMock(return_value=True)
+        ), mock.patch.object(
+            market_making_trading.trading_api, "get_all_exchange_ids_with_same_matrix_id",
+            mock.Mock(return_value=[exchange_manager.id])
+        ), mock.patch.object(
+            market_making_trading.trading_api, "get_exchange_manager_from_exchange_id",
+            mock.Mock(return_value=exchange_manager)
+        ), mock.patch.object(
+            market_making_trading.trading_personal_data, "get_potentially_outdated_price",
+            mock.Mock(side_effect=lambda *_args, **_kwargs: (prices.pop(0), True))
+        ):
+            assert await producer._get_reference_price() == decimal.Decimal("1000")
+            assert await producer._get_reference_price() == decimal.Decimal("1000")
+            # a pump-style spike on the raw mark price should be outvoted by the 2 prior samples
+            # (median of [1000, 1000, 2000] = 1000) rather than immediately used to quote against
+            smoothed = await producer._get_reference_price()
+            assert smoothed == decimal.Decimal("1000")
