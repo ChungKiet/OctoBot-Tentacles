@@ -18,6 +18,7 @@ import contextlib
 import mock
 import os
 import pytest
+import types
 
 
 import async_channel.util as channel_util
@@ -1626,3 +1627,77 @@ async def test_get_reference_price_uses_smoothed_median_when_enabled():
             # (median of [1000, 1000, 2000] = 1000) rather than immediately used to quote against
             smoothed = await producer._get_reference_price()
             assert smoothed == decimal.Decimal("1000")
+
+
+# --- round-trip guard ---
+
+async def test_round_trip_guard_disabled_by_default():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        assert producer.round_trip_guard_seconds == 0
+        bids = [_make_book_order(trading_enums.TradeOrderSide.BUY, "1000", "1")]
+        ideal_distribution = types.SimpleNamespace(bids=bids, asks=[])
+        producer._record_fill_for_round_trip_guard(trading_enums.TradeOrderSide.SELL, decimal.Decimal("900"))
+        assert producer._last_fill_price_by_side == {}
+        producer._apply_round_trip_guard(ideal_distribution)
+        assert bids[0].price == decimal.Decimal("1000")
+
+
+async def test_record_fill_for_round_trip_guard_records_price_and_time():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.round_trip_guard_seconds = 60
+        producer._record_fill_for_round_trip_guard(trading_enums.TradeOrderSide.SELL, decimal.Decimal("1000"))
+        price, recorded_at = producer._last_fill_price_by_side[trading_enums.TradeOrderSide.SELL]
+        assert price == decimal.Decimal("1000")
+        assert recorded_at == exchange_manager.exchange.get_exchange_current_time()
+
+
+async def test_round_trip_guard_clamps_bid_above_last_sell_fill():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.round_trip_guard_seconds = 60
+        # min_spread is 0.1% (ratio 0.001) per _get_mm_config: ceiling = 1000 * (1 - 0.001) = 999
+        producer._last_fill_price_by_side[trading_enums.TradeOrderSide.SELL] = (
+            decimal.Decimal("1000"), exchange_manager.exchange.get_exchange_current_time()
+        )
+        bids = [
+            _make_book_order(trading_enums.TradeOrderSide.BUY, "999.5", "1"),
+            _make_book_order(trading_enums.TradeOrderSide.BUY, "990", "1"),
+        ]
+        ideal_distribution = types.SimpleNamespace(bids=bids, asks=[])
+        producer._apply_round_trip_guard(ideal_distribution)
+        assert bids[0].price == decimal.Decimal("999")
+        # already below the ceiling: left untouched
+        assert bids[1].price == decimal.Decimal("990")
+
+
+async def test_round_trip_guard_clamps_ask_below_last_buy_fill():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.round_trip_guard_seconds = 60
+        # floor = 1000 * (1 + 0.001) = 1001
+        producer._last_fill_price_by_side[trading_enums.TradeOrderSide.BUY] = (
+            decimal.Decimal("1000"), exchange_manager.exchange.get_exchange_current_time()
+        )
+        asks = [
+            _make_book_order(trading_enums.TradeOrderSide.SELL, "1000.5", "1"),
+            _make_book_order(trading_enums.TradeOrderSide.SELL, "1010", "1"),
+        ]
+        ideal_distribution = types.SimpleNamespace(bids=[], asks=asks)
+        producer._apply_round_trip_guard(ideal_distribution)
+        assert asks[0].price == decimal.Decimal("1001")
+        assert asks[1].price == decimal.Decimal("1010")
+
+
+async def test_round_trip_guard_expires_after_cooldown():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.round_trip_guard_seconds = 60
+        old_time = exchange_manager.exchange.get_exchange_current_time() - 61
+        producer._last_fill_price_by_side[trading_enums.TradeOrderSide.SELL] = (decimal.Decimal("1000"), old_time)
+        bids = [_make_book_order(trading_enums.TradeOrderSide.BUY, "999.5", "1")]
+        ideal_distribution = types.SimpleNamespace(bids=bids, asks=[])
+        producer._apply_round_trip_guard(ideal_distribution)
+        # cooldown expired: no clamp applied
+        assert bids[0].price == decimal.Decimal("999.5")
