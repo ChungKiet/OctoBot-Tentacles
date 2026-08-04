@@ -1838,12 +1838,20 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             max_bid_price = last_sell[0] * (trading_constants.ONE - self.order_book_distribution.min_spread)
             for order in ideal_distribution.bids:
                 if order.price > max_bid_price:
+                    self.logger.info(
+                        f"Round-trip guard: clamping {self.symbol} bid from {order.price} to {max_bid_price} "
+                        f"(would have priced worse than the last sell fill at {last_sell[0]})"
+                    )
                     order.price = max_bid_price
         last_buy = self._last_fill_price_by_side.get(trading_enums.TradeOrderSide.BUY)
         if last_buy is not None and current_time - last_buy[1] <= self.round_trip_guard_seconds:
             min_ask_price = last_buy[0] * (trading_constants.ONE + self.order_book_distribution.min_spread)
             for order in ideal_distribution.asks:
                 if order.price < min_ask_price:
+                    self.logger.info(
+                        f"Round-trip guard: clamping {self.symbol} ask from {order.price} to {min_ask_price} "
+                        f"(would have priced worse than the last buy fill at {last_buy[0]})"
+                    )
                     order.price = min_ask_price
 
     def _record_fill_for_round_trip_guard(
