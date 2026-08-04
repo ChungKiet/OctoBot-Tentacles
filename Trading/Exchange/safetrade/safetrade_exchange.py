@@ -857,31 +857,47 @@ class SafetradeClient:
             try:
                 from curl_cffi.requests import AsyncSession as _CffiSession
                 url = self._ws_private_url()
-                nonce = str(int(time.time() * 1000))
-                h = hmac.new(self.api_secret.encode('utf-8'), digestmod=hashlib.sha256)
-                h.update((nonce + self.api_key).encode('utf-8'))
-                sig = binascii.hexlify(h.digest()).decode()
-                ws_auth_headers = {
-                    'X-Auth-Apikey': self.api_key,
-                    'X-Auth-Nonce': nonce,
-                    'X-Auth-Signature': sig,
-                    'User-Agent': self._USER_AGENT,
-                }
                 async with _CffiSession(impersonate='chrome136') as _sess:
-                    async with _sess.ws_connect(url, headers=ws_auth_headers) as ws:
-                        reconnect_delay = 5.0
-                        _log.info(f"[Safetrade] Private WS connected to {url}, subscribing to order/trade events")
-                        await ws.send_str(_json.dumps({
-                            "event": "subscribe",
-                            "streams": ["order", "trade"],
-                        }))
-                        while True:
-                            try:
-                                raw, _ = await asyncio.wait_for(ws.recv(), timeout=30)
-                                data = _json.loads(raw)
-                                self._ws_handle_private(data)
-                            except asyncio.TimeoutError:
-                                await ws.send_str(_json.dumps({"event": "ping"}))
+                    # Nonce generation is timestamp-based (see _auth_headers) and Safetrade requires
+                    # nonces to be strictly increasing per API key. REST calls already serialize
+                    # nonce generation + dispatch through _rate_lock (see _request); this WS
+                    # handshake must share that same lock, otherwise a REST call and a WS
+                    # (re)connect racing concurrently can generate colliding/out-of-order nonces,
+                    # which Safetrade then rejects as "nonce_expired" on whichever request the
+                    # server sees second. The lock is only held through connection establishment,
+                    # not the long-lived receive loop below, so it doesn't block REST traffic.
+                    await self._rate_lock.acquire()
+                    lock_held = True
+                    try:
+                        nonce = str(int(time.time() * 1000))
+                        h = hmac.new(self.api_secret.encode('utf-8'), digestmod=hashlib.sha256)
+                        h.update((nonce + self.api_key).encode('utf-8'))
+                        sig = binascii.hexlify(h.digest()).decode()
+                        ws_auth_headers = {
+                            'X-Auth-Apikey': self.api_key,
+                            'X-Auth-Nonce': nonce,
+                            'X-Auth-Signature': sig,
+                            'User-Agent': self._USER_AGENT,
+                        }
+                        async with _sess.ws_connect(url, headers=ws_auth_headers) as ws:
+                            self._rate_lock.release()
+                            lock_held = False
+                            reconnect_delay = 5.0
+                            _log.info(f"[Safetrade] Private WS connected to {url}, subscribing to order/trade events")
+                            await ws.send_str(_json.dumps({
+                                "event": "subscribe",
+                                "streams": ["order", "trade"],
+                            }))
+                            while True:
+                                try:
+                                    raw, _ = await asyncio.wait_for(ws.recv(), timeout=30)
+                                    data = _json.loads(raw)
+                                    self._ws_handle_private(data)
+                                except asyncio.TimeoutError:
+                                    await ws.send_str(_json.dumps({"event": "ping"}))
+                    finally:
+                        if lock_held:
+                            self._rate_lock.release()
             except Exception as e:
                 err_str = str(e)
                 if '403' in err_str or '404' in err_str:
