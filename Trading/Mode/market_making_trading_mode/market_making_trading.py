@@ -186,6 +186,7 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
     MAX_FILL_RATE_MULTIPLIER = "max_fill_rate_multiplier"
     FILL_RATE_COOLDOWN_MINUTES = "fill_rate_cooldown_minutes"
     REFERENCE_PRICE_SMOOTHING_WINDOW_SECONDS = "reference_price_smoothing_window_seconds"
+    ROUND_TRIP_GUARD_SECONDS = "round_trip_guard_seconds"
     LOCAL_EXCHANGE_PRICE = "local"
 
     MIN_SPREAD_DESC = "Min spread %: Percentage of the current price to use as bid-ask spread."
@@ -267,6 +268,13 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
         "the rolling median of raw prices observed over this window instead of the latest single tick. "
         "Smooths out a brief spike/dump (e.g. a pump-and-dump sweep) so the whole book doesn't chase a "
         "single manipulated print. Set to 0 to disable and use the latest tick directly."
+    )
+    ROUND_TRIP_GUARD_SECONDS_DESC = (
+        "Round-trip guard (seconds): after a fill on one side, block any new order on the opposite side "
+        "from pricing worse than that fill (adjusted by the min spread) for this many seconds. Defends "
+        "against a fast buy-the-ask / nudge-the-price-up / sell-the-bid round trip that drains funds on "
+        "every repetition regardless of how small each price step is, since speed (not size) is what "
+        "makes it work. Set to 0 to disable."
     )
 
     def init_user_inputs(self, inputs: dict) -> None:
@@ -367,6 +375,11 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
             # disabled (0) by default: see MAX_INVENTORY_SKEW_PERCENT above
             self.REFERENCE_PRICE_SMOOTHING_WINDOW_SECONDS, commons_enums.UserInputTypes.FLOAT, 0, inputs,
             min_val=0, title=self.REFERENCE_PRICE_SMOOTHING_WINDOW_SECONDS_DESC,
+        )
+        self.UI.user_input(
+            # disabled (0) by default: see MAX_INVENTORY_SKEW_PERCENT above
+            self.ROUND_TRIP_GUARD_SECONDS, commons_enums.UserInputTypes.FLOAT, 0, inputs,
+            min_val=0, title=self.ROUND_TRIP_GUARD_SECONDS_DESC,
         )
 
     def get_current_state(self) -> (str, float):
@@ -827,6 +840,12 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         # pump/dump spike doesn't immediately drag the whole book with it
         self._reference_price_smoother: typing.Optional[ReferencePriceSmoother] = None
 
+        # round-trip guard: for a short cooldown after a fill, refuses to price a new order on the
+        # opposite side worse than that fill, so a fast buy-the-ask/nudge-price/sell-the-bid round trip
+        # can't repeatedly realize a loss no matter how quickly it's repeated
+        self.round_trip_guard_seconds: float = 0
+        self._last_fill_price_by_side: dict[trading_enums.TradeOrderSide, tuple] = {}
+
         self.symbol_trading_config: dict = None
         self.healthy = False
         self.is_first_execution: bool = True
@@ -947,6 +966,9 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self._reference_price_smoother = (
             ReferencePriceSmoother(reference_price_smoothing_window_seconds)
             if reference_price_smoothing_window_seconds > 0 else None
+        )
+        self.round_trip_guard_seconds = float(
+            self.symbol_trading_config.get(self.trading_mode.ROUND_TRIP_GUARD_SECONDS, 0) or 0
         )
         if len(self.exchange_manager.exchange_config.traded_symbols) > 1:
             error = (
@@ -1275,6 +1297,9 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             symbol_market,
             available_base=theoretically_available_base, available_quote=theoretically_available_quote,
         )
+        # hard price clamp: never let a recompute price a new order worse than the bot's own very
+        # recent fill on the other side, regardless of what the reference price is doing
+        self._apply_round_trip_guard(ideal_distribution)
         # update last target orders count
         self.last_target_sell_orders_count = len(ideal_distribution.asks)
         self.last_target_buy_orders_count = len(ideal_distribution.bids)
@@ -1793,6 +1818,43 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         ask_scale = trading_constants.ONE - (max(-skew, trading_constants.ZERO) * skew_ratio)
         return bid_scale, ask_scale
 
+    def _apply_round_trip_guard(
+        self, ideal_distribution: order_book_distribution.OrderBookDistribution
+    ) -> None:
+        """
+        For a short cooldown after a fill, refuses to price a new order on the opposite side worse than
+        that fill (adjusted by min_spread): after a sell fill at price P, no bid may price above
+        P * (1 - min_spread); after a buy fill at price P, no ask may price below P * (1 + min_spread).
+        Defends against a fast buy-the-ask/nudge-the-price-up/sell-the-bid round trip that realizes a
+        loss on every repetition regardless of how small each price step is (speed, not size, is what
+        makes it work) -- unlike reference price smoothing or the fill-rate breaker, this is a hard,
+        deterministic per-order price clamp rather than a statistical/threshold trigger.
+        """
+        if self.round_trip_guard_seconds <= trading_constants.ZERO:
+            return
+        current_time = self.exchange_manager.exchange.get_exchange_current_time()
+        last_sell = self._last_fill_price_by_side.get(trading_enums.TradeOrderSide.SELL)
+        if last_sell is not None and current_time - last_sell[1] <= self.round_trip_guard_seconds:
+            max_bid_price = last_sell[0] * (trading_constants.ONE - self.order_book_distribution.min_spread)
+            for order in ideal_distribution.bids:
+                if order.price > max_bid_price:
+                    order.price = max_bid_price
+        last_buy = self._last_fill_price_by_side.get(trading_enums.TradeOrderSide.BUY)
+        if last_buy is not None and current_time - last_buy[1] <= self.round_trip_guard_seconds:
+            min_ask_price = last_buy[0] * (trading_constants.ONE + self.order_book_distribution.min_spread)
+            for order in ideal_distribution.asks:
+                if order.price < min_ask_price:
+                    order.price = min_ask_price
+
+    def _record_fill_for_round_trip_guard(
+        self, side: trading_enums.TradeOrderSide, filled_price: decimal.Decimal
+    ) -> None:
+        if self.round_trip_guard_seconds <= trading_constants.ZERO or filled_price <= trading_constants.ZERO:
+            return
+        self._last_fill_price_by_side[side] = (
+            filled_price, self.exchange_manager.exchange.get_exchange_current_time()
+        )
+
     def _is_fill_rate_breaker_active(self, side: trading_enums.TradeOrderSide) -> bool:
         cooldown_until = self._fill_rate_cooldown_until_by_side.get(side)
         if cooldown_until is None:
@@ -2228,14 +2290,15 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         side = order[trading_enums.ExchangeConstantsOrderColumns.SIDE.value]
         filled_quantity = decimal.Decimal(str(order[trading_enums.ExchangeConstantsOrderColumns.FILLED.value]))
         filled_price = decimal.Decimal(str(order.get(trading_enums.ExchangeConstantsOrderColumns.PRICE.value) or 0))
-        # feed both protections regardless of whether this order was created by this bot: a sweep by
-        # another actor (manually placed orders, another bot on the same account) is exactly the kind
-        # of abnormal activity the fill-rate circuit breaker is meant to catch
-        self._register_fill_for_rate_breaker(
+        fill_side = (
             trading_enums.TradeOrderSide.BUY if side == trading_enums.TradeOrderSide.BUY.value
-            else trading_enums.TradeOrderSide.SELL,
-            filled_quantity, filled_price,
+            else trading_enums.TradeOrderSide.SELL
         )
+        # feed all 3 protections regardless of whether this order was created by this bot: a sweep by
+        # another actor (manually placed orders, another bot on the same account) is exactly the kind
+        # of abnormal activity these are meant to catch
+        self._register_fill_for_rate_breaker(fill_side, filled_quantity, filled_price)
+        self._record_fill_for_round_trip_guard(fill_side, filled_price)
         if side == trading_enums.TradeOrderSide.BUY.value:
             # register_buy_fill_for_pnl_matching itself ignores order_ids this bot didn't create
             # (e.g. manually placed orders on the same account): not gated here since the framework's
