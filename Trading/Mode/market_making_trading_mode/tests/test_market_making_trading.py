@@ -1705,17 +1705,24 @@ async def test_round_trip_guard_expires_after_cooldown():
 
 # --- portfolio drawdown circuit breaker ---
 
+def _set_portfolio_totals(exchange_manager, base=None, quote=None):
+    # the breaker reads the exchange-synced .total balance directly (not a locally reconstructed
+    # "available + reserved per open order" estimate), so tests drive it through the same field
+    if base is not None:
+        trading_api.get_portfolio_currency(exchange_manager, "BTC").total = base
+    if quote is not None:
+        trading_api.get_portfolio_currency(exchange_manager, "USDT").total = quote
+
+
 async def test_portfolio_drawdown_breaker_disabled_by_default():
     symbol = "BTC/USDT"
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
         assert producer.max_portfolio_drawdown_percent == decimal.Decimal("0")
         # even a huge drop must not trigger anything while disabled
-        await producer._check_portfolio_drawdown_breaker(
-            decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1000")
-        )
-        await producer._check_portfolio_drawdown_breaker(
-            decimal.Decimal("0"), decimal.Decimal("1"), decimal.Decimal("1000")
-        )
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("1000"))
+        await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1000"))
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("1"))
+        await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1000"))
         assert producer._is_drawdown_breaker_active() is False
 
 
@@ -1724,14 +1731,12 @@ async def test_portfolio_drawdown_breaker_tracks_high_water_mark_no_trigger():
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
         producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
         # value 1000 -> new high water mark
-        await producer._check_portfolio_drawdown_breaker(
-            decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1")
-        )
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("1000"))
+        await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
         assert producer._portfolio_value_high_water_mark == decimal.Decimal("1000")
         # a small dip (5%, within the 10% limit) must not trigger
-        await producer._check_portfolio_drawdown_breaker(
-            decimal.Decimal("0"), decimal.Decimal("950"), decimal.Decimal("1")
-        )
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("950"))
+        await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
         assert producer._is_drawdown_breaker_active() is False
         # high water mark stays at the peak, not the dip
         assert producer._portfolio_value_high_water_mark == decimal.Decimal("1000")
@@ -1742,11 +1747,11 @@ async def test_portfolio_drawdown_breaker_skips_while_portfolio_update_pending()
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
         producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
         producer.drawdown_confirmation_seconds = 0
-        await producer._check_portfolio_drawdown_breaker(
-            decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1")
-        )
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("1000"))
+        await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
         assert producer._portfolio_value_high_water_mark == decimal.Decimal("1000")
         portfolio_manager = exchange_manager.exchange_personal_data.portfolio_manager
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("800"))
         with mock.patch.object(
             portfolio_manager, "has_pending_portfolio_update_events", mock.Mock(return_value=True)
         ), mock.patch.object(
@@ -1755,9 +1760,7 @@ async def test_portfolio_drawdown_breaker_skips_while_portfolio_update_pending()
             # a real 20% drop, but a fill's effect on the portfolio hasn't resolved yet: available
             # funds can be transiently understated here, so the check must be skipped entirely rather
             # than risk a false-positive permanent halt on stale/unsettled data
-            await producer._check_portfolio_drawdown_breaker(
-                decimal.Decimal("0"), decimal.Decimal("800"), decimal.Decimal("1")
-            )
+            await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
             notification_mock.assert_not_awaited()
         assert producer._is_drawdown_breaker_active() is False
         # high water mark untouched by the skipped check too
@@ -1767,9 +1770,7 @@ async def test_portfolio_drawdown_breaker_skips_while_portfolio_update_pending()
         with mock.patch.object(
             producer, "sent_once_critical_notification", mock.AsyncMock()
         ) as notification_mock:
-            await producer._check_portfolio_drawdown_breaker(
-                decimal.Decimal("0"), decimal.Decimal("800"), decimal.Decimal("1")
-            )
+            await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
             notification_mock.assert_awaited_once()
         assert producer._is_drawdown_breaker_active() is True
 
@@ -1779,16 +1780,14 @@ async def test_portfolio_drawdown_breaker_triggers_on_breach():
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
         producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
         producer.drawdown_confirmation_seconds = 0
-        await producer._check_portfolio_drawdown_breaker(
-            decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1")
-        )
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("1000"))
+        await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("800"))
         with mock.patch.object(
             producer, "sent_once_critical_notification", mock.AsyncMock()
         ) as notification_mock:
             # 20% drop: beyond the 10% limit
-            await producer._check_portfolio_drawdown_breaker(
-                decimal.Decimal("0"), decimal.Decimal("800"), decimal.Decimal("1")
-            )
+            await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
             notification_mock.assert_awaited_once()
         assert producer._is_drawdown_breaker_active() is True
 
@@ -1798,27 +1797,24 @@ async def test_portfolio_drawdown_breaker_does_not_trigger_on_transient_breach()
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
         producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
         producer.drawdown_confirmation_seconds = 60
-        await producer._check_portfolio_drawdown_breaker(
-            decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1")
-        )
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("1000"))
+        await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("800"))
         with mock.patch.object(
             producer, "sent_once_critical_notification", mock.AsyncMock()
         ) as notification_mock:
             # 20% drop: beyond the 10% limit, but only just observed -- must not trigger yet
-            await producer._check_portfolio_drawdown_breaker(
-                decimal.Decimal("0"), decimal.Decimal("800"), decimal.Decimal("1")
-            )
+            await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
             notification_mock.assert_not_awaited()
         assert producer._is_drawdown_breaker_active() is False
         assert producer._drawdown_breach_first_seen_at is not None
 
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("1000"))
         with mock.patch.object(
             producer, "sent_once_critical_notification", mock.AsyncMock()
         ) as notification_mock:
             # value recovers before the confirmation window elapses: the transient breach is dropped
-            await producer._check_portfolio_drawdown_breaker(
-                decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1")
-            )
+            await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
             notification_mock.assert_not_awaited()
         assert producer._is_drawdown_breaker_active() is False
         assert producer._drawdown_breach_first_seen_at is None
@@ -1829,16 +1825,14 @@ async def test_portfolio_drawdown_breaker_triggers_once_breach_is_sustained():
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
         producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
         producer.drawdown_confirmation_seconds = 60
-        await producer._check_portfolio_drawdown_breaker(
-            decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1")
-        )
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("1000"))
+        await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("800"))
         with mock.patch.object(
             producer, "sent_once_critical_notification", mock.AsyncMock()
         ) as notification_mock:
             # breach first observed: too soon to trigger
-            await producer._check_portfolio_drawdown_breaker(
-                decimal.Decimal("0"), decimal.Decimal("800"), decimal.Decimal("1")
-            )
+            await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
             notification_mock.assert_not_awaited()
         assert producer._is_drawdown_breaker_active() is False
 
@@ -1847,9 +1841,7 @@ async def test_portfolio_drawdown_breaker_triggers_once_breach_is_sustained():
         with mock.patch.object(
             producer, "sent_once_critical_notification", mock.AsyncMock()
         ) as notification_mock:
-            await producer._check_portfolio_drawdown_breaker(
-                decimal.Decimal("0"), decimal.Decimal("800"), decimal.Decimal("1")
-            )
+            await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
             notification_mock.assert_awaited_once()
         assert producer._is_drawdown_breaker_active() is True
 
@@ -1859,13 +1851,12 @@ async def test_portfolio_drawdown_breaker_latches_no_auto_resume():
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
         producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
         producer._drawdown_breaker_triggered = True
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("10000"))
         with mock.patch.object(
             producer, "sent_once_critical_notification", mock.AsyncMock()
         ) as notification_mock:
             # value fully recovered: breaker must stay latched, no re-evaluation, no new notification
-            await producer._check_portfolio_drawdown_breaker(
-                decimal.Decimal("0"), decimal.Decimal("10000"), decimal.Decimal("1")
-            )
+            await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
             notification_mock.assert_not_awaited()
         assert producer._is_drawdown_breaker_active() is True
 

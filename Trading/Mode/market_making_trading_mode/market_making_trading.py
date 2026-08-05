@@ -1284,9 +1284,7 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self.logger.debug(
             f"MM available {self.symbol} funds: {base}: {float(available_base)} {quote}: {float(available_quote)}"
         )
-        await self._check_portfolio_drawdown_breaker(
-            theoretically_available_base, theoretically_available_quote, reference_price
-        )
+        await self._check_portfolio_drawdown_breaker(reference_price)
 
         # 2. cancel outdated orders
         outdated_orders = self._get_orders_to_cancel(sorted_orders, reference_price)
@@ -1918,9 +1916,7 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
     def _is_drawdown_breaker_active(self) -> bool:
         return self._drawdown_breaker_triggered
 
-    async def _check_portfolio_drawdown_breaker(
-        self, available_base: decimal.Decimal, available_quote: decimal.Decimal, reference_price: decimal.Decimal
-    ) -> None:
+    async def _check_portfolio_drawdown_breaker(self, reference_price: decimal.Decimal) -> None:
         """
         Last-resort kill switch: tracks this strategy's managed portfolio value (quote terms) against
         its rolling high-water mark. A real, sustained loss -- caused by any mechanism, including ones
@@ -1928,6 +1924,12 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         this catches it by outcome rather than by cause. Once triggered it latches permanently for this
         producer's lifetime: no cooldown, no auto-resume, matching "stop if it can't counter it" rather
         than the self-healing behavior of the other guards.
+
+        Uses the exchange-synced total balance (available + locked in any open order) rather than a
+        locally reconstructed "available funds + reserved-per-open-order" estimate: the latter drifted
+        under heavy order replace churn even with zero fills, since it depends on the local open-orders
+        snapshot staying in lockstep with the exchange. The exchange-reported total doesn't have that
+        failure mode.
         """
         if self.max_portfolio_drawdown_percent <= trading_constants.ZERO or self._drawdown_breaker_triggered:
             return
@@ -1939,7 +1941,11 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         # positive. Observed live: a single fill's update event sat unresolved for several minutes.
         if self.exchange_manager.exchange_personal_data.portfolio_manager.has_pending_portfolio_update_events():
             return
-        portfolio_value = available_quote + available_base * reference_price
+        base, quote = symbol_util.parse_symbol(self.symbol).base_and_quote()
+        total_base = trading_api.get_portfolio_currency(self.exchange_manager, base).total
+        total_quote = trading_api.get_portfolio_currency(self.exchange_manager, quote).total
+        clamped_base, clamped_quote = self._clamp_to_budget(total_base, total_quote)
+        portfolio_value = clamped_quote + clamped_base * reference_price
         if portfolio_value <= trading_constants.ZERO:
             return
         self._portfolio_value_high_water_mark = max(self._portfolio_value_high_water_mark, portfolio_value)
