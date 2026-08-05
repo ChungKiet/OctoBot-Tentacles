@@ -187,6 +187,7 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
     FILL_RATE_COOLDOWN_MINUTES = "fill_rate_cooldown_minutes"
     REFERENCE_PRICE_SMOOTHING_WINDOW_SECONDS = "reference_price_smoothing_window_seconds"
     ROUND_TRIP_GUARD_SECONDS = "round_trip_guard_seconds"
+    MAX_PORTFOLIO_DRAWDOWN_PERCENT = "max_portfolio_drawdown_percent"
     LOCAL_EXCHANGE_PRICE = "local"
 
     MIN_SPREAD_DESC = "Min spread %: Percentage of the current price to use as bid-ask spread."
@@ -275,6 +276,14 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
         "against a fast buy-the-ask / nudge-the-price-up / sell-the-bid round trip that drains funds on "
         "every repetition regardless of how small each price step is, since speed (not size) is what "
         "makes it work. Set to 0 to disable."
+    )
+    MAX_PORTFOLIO_DRAWDOWN_PERCENT_DESC = (
+        "Max portfolio drawdown %: last-resort kill switch. Tracks this strategy's managed portfolio "
+        "value (in quote terms) against its rolling high-water mark; if it ever drops more than this "
+        "percentage below that peak, immediately cancels every order and permanently stops quoting on "
+        "both sides (does not auto-resume: requires a restart once the cause has been reviewed). Catches "
+        "the outcome of a real, sustained loss regardless of the mechanism -- including ones the other "
+        "protections weren't designed for. Set to 0 to disable."
     )
 
     def init_user_inputs(self, inputs: dict) -> None:
@@ -380,6 +389,11 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
             # disabled (0) by default: see MAX_INVENTORY_SKEW_PERCENT above
             self.ROUND_TRIP_GUARD_SECONDS, commons_enums.UserInputTypes.FLOAT, 0, inputs,
             min_val=0, title=self.ROUND_TRIP_GUARD_SECONDS_DESC,
+        )
+        self.UI.user_input(
+            # disabled (0) by default: see MAX_INVENTORY_SKEW_PERCENT above
+            self.MAX_PORTFOLIO_DRAWDOWN_PERCENT, commons_enums.UserInputTypes.FLOAT, 0, inputs,
+            min_val=0, max_val=100, title=self.MAX_PORTFOLIO_DRAWDOWN_PERCENT_DESC,
         )
 
     def get_current_state(self) -> (str, float):
@@ -846,6 +860,13 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self.round_trip_guard_seconds: float = 0
         self._last_fill_price_by_side: dict[trading_enums.TradeOrderSide, tuple] = {}
 
+        # portfolio drawdown circuit breaker: last-resort kill switch. Tracks managed portfolio value
+        # (quote terms) against its rolling high-water mark; once triggered it's a permanent latch for
+        # this producer's lifetime (no cooldown/auto-resume), unlike every other protection above
+        self.max_portfolio_drawdown_percent: decimal.Decimal = trading_constants.ZERO
+        self._portfolio_value_high_water_mark: decimal.Decimal = trading_constants.ZERO
+        self._drawdown_breaker_triggered: bool = False
+
         self.symbol_trading_config: dict = None
         self.healthy = False
         self.is_first_execution: bool = True
@@ -970,6 +991,9 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self.round_trip_guard_seconds = float(
             self.symbol_trading_config.get(self.trading_mode.ROUND_TRIP_GUARD_SECONDS, 0) or 0
         )
+        self.max_portfolio_drawdown_percent = decimal.Decimal(str(
+            self.symbol_trading_config.get(self.trading_mode.MAX_PORTFOLIO_DRAWDOWN_PERCENT, 0) or 0
+        ))
         if len(self.exchange_manager.exchange_config.traded_symbols) > 1:
             error = (
                 f"Multiple trading pair is not supported on {self.trading_mode.get_name()}. "
@@ -1243,11 +1267,22 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self.logger.debug(
             f"MM available {self.symbol} funds: {base}: {float(available_base)} {quote}: {float(available_quote)}"
         )
+        await self._check_portfolio_drawdown_breaker(
+            theoretically_available_base, theoretically_available_quote, reference_price
+        )
 
         # 2. cancel outdated orders
         outdated_orders = self._get_orders_to_cancel(sorted_orders, reference_price)
-        buy_breaker_active = self._is_fill_rate_breaker_active(trading_enums.TradeOrderSide.BUY)
-        sell_breaker_active = self._is_fill_rate_breaker_active(trading_enums.TradeOrderSide.SELL)
+        # a tripped drawdown breaker is a full, both-sides halt: reuse the exact same "paused side"
+        # plumbing the fill-rate breaker already has (outdated-order cancellation + count-0 override)
+        # instead of a separate code path
+        drawdown_breaker_active = self._is_drawdown_breaker_active()
+        buy_breaker_active = drawdown_breaker_active or self._is_fill_rate_breaker_active(
+            trading_enums.TradeOrderSide.BUY
+        )
+        sell_breaker_active = drawdown_breaker_active or self._is_fill_rate_breaker_active(
+            trading_enums.TradeOrderSide.SELL
+        )
         if buy_breaker_active or sell_breaker_active:
             # a paused side's resting orders should be pulled too, not just excluded from future creates:
             # they were quoted before the breaker triggered and could still get hit during a sweep
@@ -1862,6 +1897,46 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self._last_fill_price_by_side[side] = (
             filled_price, self.exchange_manager.exchange.get_exchange_current_time()
         )
+
+    def _is_drawdown_breaker_active(self) -> bool:
+        return self._drawdown_breaker_triggered
+
+    async def _check_portfolio_drawdown_breaker(
+        self, available_base: decimal.Decimal, available_quote: decimal.Decimal, reference_price: decimal.Decimal
+    ) -> None:
+        """
+        Last-resort kill switch: tracks this strategy's managed portfolio value (quote terms) against
+        its rolling high-water mark. A real, sustained loss -- caused by any mechanism, including ones
+        the other protections above weren't designed for -- eventually shows up here as a drawdown, so
+        this catches it by outcome rather than by cause. Once triggered it latches permanently for this
+        producer's lifetime: no cooldown, no auto-resume, matching "stop if it can't counter it" rather
+        than the self-healing behavior of the other guards.
+        """
+        if self.max_portfolio_drawdown_percent <= trading_constants.ZERO or self._drawdown_breaker_triggered:
+            return
+        if reference_price <= trading_constants.ZERO:
+            return
+        portfolio_value = available_quote + available_base * reference_price
+        if portfolio_value <= trading_constants.ZERO:
+            return
+        self._portfolio_value_high_water_mark = max(self._portfolio_value_high_water_mark, portfolio_value)
+        if self._portfolio_value_high_water_mark <= trading_constants.ZERO:
+            return
+        drawdown_percent = (
+            (self._portfolio_value_high_water_mark - portfolio_value)
+            / self._portfolio_value_high_water_mark * trading_constants.ONE_HUNDRED
+        )
+        if drawdown_percent > self.max_portfolio_drawdown_percent:
+            self._drawdown_breaker_triggered = True
+            error_details = (
+                f"{self.symbol} portfolio value ({float(portfolio_value)}) dropped "
+                f"{float(drawdown_percent):.2f}% below its recent high ({float(self._portfolio_value_high_water_mark)}), "
+                f"beyond the configured {float(self.max_portfolio_drawdown_percent)}% limit. "
+                f"All quoting on both sides is now permanently stopped for this run: cancelling every "
+                f"order and refusing to create new ones. This requires manual review before restarting."
+            )
+            self.logger.error(f"Portfolio drawdown circuit breaker triggered: {error_details}")
+            await self.sent_once_critical_notification("Portfolio drawdown limit reached", error_details)
 
     def _is_fill_rate_breaker_active(self, side: trading_enums.TradeOrderSide) -> bool:
         cooldown_until = self._fill_rate_cooldown_until_by_side.get(side)
