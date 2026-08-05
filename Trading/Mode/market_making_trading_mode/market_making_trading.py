@@ -1916,6 +1916,12 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             return
         if reference_price <= trading_constants.ZERO:
             return
+        # skip while a fill's effect on the portfolio hasn't been resolved yet: in that window, funds
+        # can be transiently understated (already reserved/spent for the filled order but not yet
+        # credited back), which would otherwise read as a false portfolio drop and trigger a false
+        # positive. Observed live: a single fill's update event sat unresolved for several minutes.
+        if self.exchange_manager.exchange_personal_data.portfolio_manager.has_pending_portfolio_update_events():
+            return
         portfolio_value = available_quote + available_base * reference_price
         if portfolio_value <= trading_constants.ZERO:
             return

@@ -1737,6 +1737,42 @@ async def test_portfolio_drawdown_breaker_tracks_high_water_mark_no_trigger():
         assert producer._portfolio_value_high_water_mark == decimal.Decimal("1000")
 
 
+async def test_portfolio_drawdown_breaker_skips_while_portfolio_update_pending():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
+        await producer._check_portfolio_drawdown_breaker(
+            decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1")
+        )
+        assert producer._portfolio_value_high_water_mark == decimal.Decimal("1000")
+        portfolio_manager = exchange_manager.exchange_personal_data.portfolio_manager
+        with mock.patch.object(
+            portfolio_manager, "has_pending_portfolio_update_events", mock.Mock(return_value=True)
+        ), mock.patch.object(
+            producer, "sent_once_critical_notification", mock.AsyncMock()
+        ) as notification_mock:
+            # a real 20% drop, but a fill's effect on the portfolio hasn't resolved yet: available
+            # funds can be transiently understated here, so the check must be skipped entirely rather
+            # than risk a false-positive permanent halt on stale/unsettled data
+            await producer._check_portfolio_drawdown_breaker(
+                decimal.Decimal("0"), decimal.Decimal("800"), decimal.Decimal("1")
+            )
+            notification_mock.assert_not_awaited()
+        assert producer._is_drawdown_breaker_active() is False
+        # high water mark untouched by the skipped check too
+        assert producer._portfolio_value_high_water_mark == decimal.Decimal("1000")
+
+        # once the portfolio settles (no more pending events), the same drop is correctly caught
+        with mock.patch.object(
+            producer, "sent_once_critical_notification", mock.AsyncMock()
+        ) as notification_mock:
+            await producer._check_portfolio_drawdown_breaker(
+                decimal.Decimal("0"), decimal.Decimal("800"), decimal.Decimal("1")
+            )
+            notification_mock.assert_awaited_once()
+        assert producer._is_drawdown_breaker_active() is True
+
+
 async def test_portfolio_drawdown_breaker_triggers_on_breach():
     symbol = "BTC/USDT"
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
