@@ -1701,3 +1701,95 @@ async def test_round_trip_guard_expires_after_cooldown():
         producer._apply_round_trip_guard(ideal_distribution)
         # cooldown expired: no clamp applied
         assert bids[0].price == decimal.Decimal("999.5")
+
+
+# --- portfolio drawdown circuit breaker ---
+
+async def test_portfolio_drawdown_breaker_disabled_by_default():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        assert producer.max_portfolio_drawdown_percent == decimal.Decimal("0")
+        # even a huge drop must not trigger anything while disabled
+        await producer._check_portfolio_drawdown_breaker(
+            decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1000")
+        )
+        await producer._check_portfolio_drawdown_breaker(
+            decimal.Decimal("0"), decimal.Decimal("1"), decimal.Decimal("1000")
+        )
+        assert producer._is_drawdown_breaker_active() is False
+
+
+async def test_portfolio_drawdown_breaker_tracks_high_water_mark_no_trigger():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
+        # value 1000 -> new high water mark
+        await producer._check_portfolio_drawdown_breaker(
+            decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1")
+        )
+        assert producer._portfolio_value_high_water_mark == decimal.Decimal("1000")
+        # a small dip (5%, within the 10% limit) must not trigger
+        await producer._check_portfolio_drawdown_breaker(
+            decimal.Decimal("0"), decimal.Decimal("950"), decimal.Decimal("1")
+        )
+        assert producer._is_drawdown_breaker_active() is False
+        # high water mark stays at the peak, not the dip
+        assert producer._portfolio_value_high_water_mark == decimal.Decimal("1000")
+
+
+async def test_portfolio_drawdown_breaker_triggers_on_breach():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
+        await producer._check_portfolio_drawdown_breaker(
+            decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1")
+        )
+        with mock.patch.object(
+            producer, "sent_once_critical_notification", mock.AsyncMock()
+        ) as notification_mock:
+            # 20% drop: beyond the 10% limit
+            await producer._check_portfolio_drawdown_breaker(
+                decimal.Decimal("0"), decimal.Decimal("800"), decimal.Decimal("1")
+            )
+            notification_mock.assert_awaited_once()
+        assert producer._is_drawdown_breaker_active() is True
+
+
+async def test_portfolio_drawdown_breaker_latches_no_auto_resume():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
+        producer._drawdown_breaker_triggered = True
+        with mock.patch.object(
+            producer, "sent_once_critical_notification", mock.AsyncMock()
+        ) as notification_mock:
+            # value fully recovered: breaker must stay latched, no re-evaluation, no new notification
+            await producer._check_portfolio_drawdown_breaker(
+                decimal.Decimal("0"), decimal.Decimal("10000"), decimal.Decimal("1")
+            )
+            notification_mock.assert_not_awaited()
+        assert producer._is_drawdown_breaker_active() is True
+
+
+async def test_handle_market_making_orders_halts_both_sides_when_drawdown_breaker_triggers():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        price = decimal.Decimal(1000)
+        with mock.patch.object(
+            producer, "_get_reference_price", mock.AsyncMock(return_value=price)
+        ), mock.patch.object(
+            producer, "_get_daily_volume", mock.AsyncMock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
+        ):
+            assert await producer._handle_market_making_orders(price, SYMBOL_MARKET, "ref_price", False) is True
+            for _ in range(20):
+                await asyncio_tools.wait_asyncio_next_cycle()
+            open_orders = exchange_manager.exchange_personal_data.orders_manager.get_open_orders(symbol)
+            assert open_orders
+
+            producer._drawdown_breaker_triggered = True
+            assert await producer._handle_market_making_orders(price, SYMBOL_MARKET, "ref_price_2", False) is True
+            for _ in range(20):
+                await asyncio_tools.wait_asyncio_next_cycle()
+            open_orders = exchange_manager.exchange_personal_data.orders_manager.get_open_orders(symbol)
+            # both sides halted: every previously-open order got cancelled, nothing new created
+            assert not open_orders
