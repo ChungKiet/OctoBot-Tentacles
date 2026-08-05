@@ -1741,6 +1741,7 @@ async def test_portfolio_drawdown_breaker_skips_while_portfolio_update_pending()
     symbol = "BTC/USDT"
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
         producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
+        producer.drawdown_confirmation_seconds = 0
         await producer._check_portfolio_drawdown_breaker(
             decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1")
         )
@@ -1777,6 +1778,7 @@ async def test_portfolio_drawdown_breaker_triggers_on_breach():
     symbol = "BTC/USDT"
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
         producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
+        producer.drawdown_confirmation_seconds = 0
         await producer._check_portfolio_drawdown_breaker(
             decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1")
         )
@@ -1784,6 +1786,67 @@ async def test_portfolio_drawdown_breaker_triggers_on_breach():
             producer, "sent_once_critical_notification", mock.AsyncMock()
         ) as notification_mock:
             # 20% drop: beyond the 10% limit
+            await producer._check_portfolio_drawdown_breaker(
+                decimal.Decimal("0"), decimal.Decimal("800"), decimal.Decimal("1")
+            )
+            notification_mock.assert_awaited_once()
+        assert producer._is_drawdown_breaker_active() is True
+
+
+async def test_portfolio_drawdown_breaker_does_not_trigger_on_transient_breach():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
+        producer.drawdown_confirmation_seconds = 60
+        await producer._check_portfolio_drawdown_breaker(
+            decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1")
+        )
+        with mock.patch.object(
+            producer, "sent_once_critical_notification", mock.AsyncMock()
+        ) as notification_mock:
+            # 20% drop: beyond the 10% limit, but only just observed -- must not trigger yet
+            await producer._check_portfolio_drawdown_breaker(
+                decimal.Decimal("0"), decimal.Decimal("800"), decimal.Decimal("1")
+            )
+            notification_mock.assert_not_awaited()
+        assert producer._is_drawdown_breaker_active() is False
+        assert producer._drawdown_breach_first_seen_at is not None
+
+        with mock.patch.object(
+            producer, "sent_once_critical_notification", mock.AsyncMock()
+        ) as notification_mock:
+            # value recovers before the confirmation window elapses: the transient breach is dropped
+            await producer._check_portfolio_drawdown_breaker(
+                decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1")
+            )
+            notification_mock.assert_not_awaited()
+        assert producer._is_drawdown_breaker_active() is False
+        assert producer._drawdown_breach_first_seen_at is None
+
+
+async def test_portfolio_drawdown_breaker_triggers_once_breach_is_sustained():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
+        producer.drawdown_confirmation_seconds = 60
+        await producer._check_portfolio_drawdown_breaker(
+            decimal.Decimal("0"), decimal.Decimal("1000"), decimal.Decimal("1")
+        )
+        with mock.patch.object(
+            producer, "sent_once_critical_notification", mock.AsyncMock()
+        ) as notification_mock:
+            # breach first observed: too soon to trigger
+            await producer._check_portfolio_drawdown_breaker(
+                decimal.Decimal("0"), decimal.Decimal("800"), decimal.Decimal("1")
+            )
+            notification_mock.assert_not_awaited()
+        assert producer._is_drawdown_breaker_active() is False
+
+        # simulate the breach having been continuously observed for over the confirmation window
+        producer._drawdown_breach_first_seen_at -= 61
+        with mock.patch.object(
+            producer, "sent_once_critical_notification", mock.AsyncMock()
+        ) as notification_mock:
             await producer._check_portfolio_drawdown_breaker(
                 decimal.Decimal("0"), decimal.Decimal("800"), decimal.Decimal("1")
             )

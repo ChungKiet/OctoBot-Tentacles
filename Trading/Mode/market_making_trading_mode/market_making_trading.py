@@ -188,6 +188,7 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
     REFERENCE_PRICE_SMOOTHING_WINDOW_SECONDS = "reference_price_smoothing_window_seconds"
     ROUND_TRIP_GUARD_SECONDS = "round_trip_guard_seconds"
     MAX_PORTFOLIO_DRAWDOWN_PERCENT = "max_portfolio_drawdown_percent"
+    DRAWDOWN_CONFIRMATION_SECONDS = "drawdown_confirmation_seconds"
     LOCAL_EXCHANGE_PRICE = "local"
 
     MIN_SPREAD_DESC = "Min spread %: Percentage of the current price to use as bid-ask spread."
@@ -284,6 +285,13 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
         "both sides (does not auto-resume: requires a restart once the cause has been reviewed). Catches "
         "the outcome of a real, sustained loss regardless of the mechanism -- including ones the other "
         "protections weren't designed for. Set to 0 to disable."
+    )
+    DRAWDOWN_CONFIRMATION_SECONDS_DESC = (
+        "Drawdown confirmation seconds: how long a portfolio drawdown breach must persist before the "
+        "kill switch above actually triggers. A single instantaneous reading can be transiently wrong "
+        "(eg. local funds/open orders bookkeeping momentarily out of sync with the exchange during "
+        "order replace bursts, with no actual loss), so the breach must still be present after this "
+        "many seconds of continued checking before it latches. Set to 0 to trigger on the first read."
     )
 
     def init_user_inputs(self, inputs: dict) -> None:
@@ -389,6 +397,10 @@ class MarketMakingTradingMode(trading_modes.AbstractTradingMode):
             # disabled (0) by default: see MAX_INVENTORY_SKEW_PERCENT above
             self.ROUND_TRIP_GUARD_SECONDS, commons_enums.UserInputTypes.FLOAT, 0, inputs,
             min_val=0, title=self.ROUND_TRIP_GUARD_SECONDS_DESC,
+        )
+        self.UI.user_input(
+            self.DRAWDOWN_CONFIRMATION_SECONDS, commons_enums.UserInputTypes.FLOAT, 60, inputs,
+            min_val=0, title=self.DRAWDOWN_CONFIRMATION_SECONDS_DESC,
         )
         self.UI.user_input(
             # disabled (0) by default: see MAX_INVENTORY_SKEW_PERCENT above
@@ -864,8 +876,10 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         # (quote terms) against its rolling high-water mark; once triggered it's a permanent latch for
         # this producer's lifetime (no cooldown/auto-resume), unlike every other protection above
         self.max_portfolio_drawdown_percent: decimal.Decimal = trading_constants.ZERO
+        self.drawdown_confirmation_seconds: float = 60
         self._portfolio_value_high_water_mark: decimal.Decimal = trading_constants.ZERO
         self._drawdown_breaker_triggered: bool = False
+        self._drawdown_breach_first_seen_at: typing.Optional[decimal.Decimal] = None
 
         self.symbol_trading_config: dict = None
         self.healthy = False
@@ -994,6 +1008,9 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self.max_portfolio_drawdown_percent = decimal.Decimal(str(
             self.symbol_trading_config.get(self.trading_mode.MAX_PORTFOLIO_DRAWDOWN_PERCENT, 0) or 0
         ))
+        self.drawdown_confirmation_seconds = float(
+            self.symbol_trading_config.get(self.trading_mode.DRAWDOWN_CONFIRMATION_SECONDS, 60) or 0
+        )
         if len(self.exchange_manager.exchange_config.traded_symbols) > 1:
             error = (
                 f"Multiple trading pair is not supported on {self.trading_mode.get_name()}. "
@@ -1932,17 +1949,30 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             (self._portfolio_value_high_water_mark - portfolio_value)
             / self._portfolio_value_high_water_mark * trading_constants.ONE_HUNDRED
         )
-        if drawdown_percent > self.max_portfolio_drawdown_percent:
-            self._drawdown_breaker_triggered = True
-            error_details = (
-                f"{self.symbol} portfolio value ({float(portfolio_value)}) dropped "
-                f"{float(drawdown_percent):.2f}% below its recent high ({float(self._portfolio_value_high_water_mark)}), "
-                f"beyond the configured {float(self.max_portfolio_drawdown_percent)}% limit. "
-                f"All quoting on both sides is now permanently stopped for this run: cancelling every "
-                f"order and refusing to create new ones. This requires manual review before restarting."
-            )
-            self.logger.error(f"Portfolio drawdown circuit breaker triggered: {error_details}")
-            await self.sent_once_critical_notification("Portfolio drawdown limit reached", error_details)
+        if drawdown_percent <= self.max_portfolio_drawdown_percent:
+            # no breach on this read: any previously accumulating breach was transient, drop it
+            self._drawdown_breach_first_seen_at = None
+            return
+        # a single instantaneous read can be transiently wrong (eg. local available-funds/open-orders
+        # bookkeeping momentarily out of sync with the exchange during order replace bursts, with no
+        # actual loss involved), so require the breach to persist for drawdown_confirmation_seconds of
+        # continued checking before actually latching the breaker
+        now = self.exchange_manager.exchange.get_exchange_current_time()
+        if self._drawdown_breach_first_seen_at is None:
+            self._drawdown_breach_first_seen_at = now
+        if now - self._drawdown_breach_first_seen_at < self.drawdown_confirmation_seconds:
+            return
+        self._drawdown_breaker_triggered = True
+        error_details = (
+            f"{self.symbol} portfolio value ({float(portfolio_value)}) dropped "
+            f"{float(drawdown_percent):.2f}% below its recent high ({float(self._portfolio_value_high_water_mark)}), "
+            f"beyond the configured {float(self.max_portfolio_drawdown_percent)}% limit, sustained for at "
+            f"least {self.drawdown_confirmation_seconds}s. "
+            f"All quoting on both sides is now permanently stopped for this run: cancelling every "
+            f"order and refusing to create new ones. This requires manual review before restarting."
+        )
+        self.logger.error(f"Portfolio drawdown circuit breaker triggered: {error_details}")
+        await self.sent_once_critical_notification("Portfolio drawdown limit reached", error_details)
 
     def _is_fill_rate_breaker_active(self, side: trading_enums.TradeOrderSide) -> bool:
         cooldown_until = self._fill_rate_cooldown_until_by_side.get(side)
