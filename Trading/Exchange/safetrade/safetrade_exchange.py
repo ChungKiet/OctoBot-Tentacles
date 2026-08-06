@@ -45,6 +45,10 @@ class SafetradeClient:
         '1m': 1, '5m': 5, '15m': 15, '30m': 30,
         '1h': 60, '4h': 240, '6h': 360, '12h': 720, '1d': 1440, '1w': 10080,
     }
+    # transient network failures (DNS resolution timeout, connection reset, etc.) get retried
+    # before giving up -- see _request() for why this matters at exchange-manager init time
+    REQUEST_RETRY_ATTEMPTS = 3
+    REQUEST_RETRY_DELAY_SECONDS = 3
     ORDER_STATE_MAP = {
         'wait': 'open',
         'done': 'closed',
@@ -207,14 +211,38 @@ class SafetradeClient:
             body_text = ''
             try:
                 from curl_cffi.requests import AsyncSession as _CffiSession
-                async with _CffiSession(impersonate="chrome136") as _sess:
-                    _kw: dict = {'headers': headers, 'timeout': 30}
-                    if data is not None:
-                        _kw['json'] = data
-                    _resp = await _sess.request(method.upper(), url, **_kw)
-                    status_code = _resp.status_code
-                    body_text = (_resp.text or '').strip()
             except ImportError:
+                _CffiSession = None
+            if _CffiSession is not None:
+                # retry on transient network-level failures (DNS resolution timeout, connection
+                # reset, etc.) -- confirmed live: a single DNS timeout here used to propagate
+                # uncaught all the way up through load_markets() and fatally crash the whole
+                # exchange manager initialization with no retry, silently leaving the bot alive
+                # but never trading
+                last_network_error = None
+                for attempt in range(self.REQUEST_RETRY_ATTEMPTS):
+                    try:
+                        async with _CffiSession(impersonate="chrome136") as _sess:
+                            _kw: dict = {'headers': headers, 'timeout': 30}
+                            if data is not None:
+                                _kw['json'] = data
+                            _resp = await _sess.request(method.upper(), url, **_kw)
+                            status_code = _resp.status_code
+                            body_text = (_resp.text or '').strip()
+                        last_network_error = None
+                        break
+                    except Exception as network_err:
+                        last_network_error = network_err
+                        if attempt < self.REQUEST_RETRY_ATTEMPTS - 1:
+                            _log.warning(
+                                f"Safetrade {method} {path} network error (attempt {attempt + 1}/"
+                                f"{self.REQUEST_RETRY_ATTEMPTS}): {network_err}. Retrying in "
+                                f"{self.REQUEST_RETRY_DELAY_SECONDS}s."
+                            )
+                            await asyncio.sleep(self.REQUEST_RETRY_DELAY_SECONDS)
+                if last_network_error is not None:
+                    raise last_network_error
+            else:
                 # Fallback: subprocess curl
                 cmd = [
                     'curl', '-s', '-X', method.upper(),
