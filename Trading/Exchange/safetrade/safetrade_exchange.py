@@ -1055,8 +1055,31 @@ class SafetradeConnector(exchanges.CCXTConnector):
 
     async def initialize_impl(self):
         await super().initialize_impl()
+        self._fixup_client_base_url()
         self.client._on_order_update = self._schedule_ws_order_update
         self.client._ws_private_ensure_started()
+
+    def _fixup_client_base_url(self):
+        # _create_client() runs synchronously at the end of CCXTConnector.__init__, which itself
+        # typically runs while the owning Exchange object is still constructing self.connector --
+        # self.exchange_manager.exchange isn't assigned back to that Exchange instance yet at that
+        # point, so reading tentacle_config through it silently fails (caught broadly below) and
+        # base_url defaults to production safetrade.com even when this bot is configured for a
+        # different "rest" endpoint (eg. a dev/test instance). Confirmed live: the exchange ended up
+        # authenticated against production with credentials that only exist on the configured dev
+        # endpoint, surfacing as a 404 on the account balance check. By the time initialize_impl runs,
+        # exchange_manager.exchange is reliably set, so re-resolve and correct base_url here.
+        try:
+            tentacle_config = self.exchange_manager.exchange.tentacle_config or {}
+        except Exception:
+            return
+        correct_base_url = tentacle_config.get(REST_KEY, SAFETRADE_BASE_URL).rstrip('/')
+        if self.client.base_url != correct_base_url:
+            self.logger.warning(
+                f"[Safetrade] Correcting client base_url from {self.client.base_url} to "
+                f"{correct_base_url} (was resolved before exchange_manager.exchange was available)."
+            )
+            self.client.base_url = correct_base_url
 
     def _schedule_ws_order_update(self, exchange_id: str, parsed_order: dict):
         """Non-async bridge: schedule immediate OctoBot processing of a WS-reported fill."""
