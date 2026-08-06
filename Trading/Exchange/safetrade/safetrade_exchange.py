@@ -1054,8 +1054,11 @@ class SafetradeConnector(exchanges.CCXTConnector):
         return SafetradeClient(base_url=base_url)
 
     async def initialize_impl(self):
-        await super().initialize_impl()
+        # must run before super().initialize_impl(): that call is what performs the connection
+        # check / api key rights validation that a wrong base_url would poison (see
+        # _fixup_client_base_url for why base_url can be wrong at this point)
         self._fixup_client_base_url()
+        await super().initialize_impl()
         self.client._on_order_update = self._schedule_ws_order_update
         self.client._ws_private_ensure_started()
 
