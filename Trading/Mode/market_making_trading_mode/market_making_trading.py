@@ -707,6 +707,12 @@ class MarketMakingTradingModeConsumer(trading_modes.AbstractTradingModeConsumer)
             raise NotImplementedError(
                 f"{self.trading_mode.symbol} {self.exchange_manager.exchange_name} {action} is not supported"
             )
+        # exchange-reported balance totals aren't atomic across order replace churn (see
+        # _check_portfolio_drawdown_breaker): stamp every create/cancel so that check can wait out a
+        # quiet window afterward instead of reading a mid-churn snapshot
+        self.trading_mode.producers[0]._last_order_action_at = (
+            self.exchange_manager.exchange.get_exchange_current_time()
+        )
         if actions_class not in processed_actions:
             processed_actions[actions_class] = 1
         else:
@@ -880,6 +886,12 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self._portfolio_value_high_water_mark: decimal.Decimal = trading_constants.ZERO
         self._drawdown_breaker_triggered: bool = False
         self._drawdown_breach_first_seen_at: typing.Optional[decimal.Decimal] = None
+        # exchange-reported per-currency totals were observed to swing by real dollar amounts with zero
+        # trades behind it while orders are actively being created/cancelled (order replace churn) --
+        # the exchange's own balance snapshot isn't atomic across that churn, so give it a quiet window
+        # after the last order action before trusting a reading for the drawdown check
+        self._last_order_action_at: typing.Optional[decimal.Decimal] = None
+        self.DRAWDOWN_ORDER_CHURN_QUIET_SECONDS: float = 15
 
         self.symbol_trading_config: dict = None
         self.healthy = False
@@ -1928,8 +1940,12 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         Uses the exchange-synced total balance (available + locked in any open order) rather than a
         locally reconstructed "available funds + reserved-per-open-order" estimate: the latter drifted
         under heavy order replace churn even with zero fills, since it depends on the local open-orders
-        snapshot staying in lockstep with the exchange. The exchange-reported total doesn't have that
-        failure mode.
+        snapshot staying in lockstep with the exchange.
+
+        The exchange-reported total is itself not atomic during order replace churn either: observed
+        live, a currency's reported total swung by several real dollars across consecutive balance
+        syncs with zero trades in between, while dozens of create/cancel order actions were in flight
+        for this symbol -- so a quiet window after the last order action is also required below.
         """
         if self.max_portfolio_drawdown_percent <= trading_constants.ZERO or self._drawdown_breaker_triggered:
             return
@@ -1940,6 +1956,12 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         # credited back), which would otherwise read as a false portfolio drop and trigger a false
         # positive. Observed live: a single fill's update event sat unresolved for several minutes.
         if self.exchange_manager.exchange_personal_data.portfolio_manager.has_pending_portfolio_update_events():
+            return
+        now = self.exchange_manager.exchange.get_exchange_current_time()
+        if (
+            self._last_order_action_at is not None
+            and now - self._last_order_action_at < self.DRAWDOWN_ORDER_CHURN_QUIET_SECONDS
+        ):
             return
         base, quote = symbol_util.parse_symbol(self.symbol).base_and_quote()
         total_base = trading_api.get_portfolio_currency(self.exchange_manager, base).total
@@ -1963,7 +1985,6 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         # bookkeeping momentarily out of sync with the exchange during order replace bursts, with no
         # actual loss involved), so require the breach to persist for drawdown_confirmation_seconds of
         # continued checking before actually latching the breaker
-        now = self.exchange_manager.exchange.get_exchange_current_time()
         if self._drawdown_breach_first_seen_at is None:
             self._drawdown_breach_first_seen_at = now
         if now - self._drawdown_breach_first_seen_at < self.drawdown_confirmation_seconds:
