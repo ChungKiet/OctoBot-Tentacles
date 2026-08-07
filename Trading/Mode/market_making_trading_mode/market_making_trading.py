@@ -1539,7 +1539,7 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         # triggering the breaker every ~15 minutes while sell orders kept being created the whole time
         # anyway. The pending amount is preserved (not drained) so it's honored once the pause lifts.
         if not sell_breaker_active:
-            self._apply_pending_relist(order_actions_plan, reference_price, symbol_market)
+            self._apply_pending_relist(order_actions_plan, reference_price, symbol_market, available_base)
 
         order_actions_plan.trigger_source = trigger_source
         # 4. push orders creation and cancel plan
@@ -2143,7 +2143,8 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
                     order.amount = trading_constants.ZERO
 
     def _apply_pending_relist(
-        self, order_actions_plan: OrdersUpdatePlan, reference_price: decimal.Decimal, symbol_market: dict
+        self, order_actions_plan: OrdersUpdatePlan, reference_price: decimal.Decimal, symbol_market: dict,
+        available_base: decimal.Decimal,
     ) -> None:
         if self._pending_relist_base_amount <= trading_constants.ZERO:
             return
@@ -2159,6 +2160,22 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             self._pending_relist_base_amount = trading_constants.ZERO
             return
         shortfall = self._pending_relist_base_amount - total_sell_create_amount
+        # clamp to what's actually free right now: _pending_relist_base_amount is the raw filled
+        # quantity from order_filled_callback, unrelated to available_base's fee-reservation safety
+        # margin. Confirmed live: relisting the exact just-bought amount verbatim can exceed what the
+        # exchange will actually let a sell order reserve, failing every cycle indefinitely since nothing
+        # here previously re-checked against real available funds before applying it
+        free_for_relist = max(available_base - total_sell_create_amount, trading_constants.ZERO)
+        if shortfall > free_for_relist:
+            self.logger.debug(
+                f"Guaranteed relist: capping shortfall from {shortfall} to {free_for_relist} "
+                f"{self.symbol} -- not enough available base to relist the full amount right now."
+            )
+            shortfall = free_for_relist
+        if shortfall <= trading_constants.ZERO:
+            # nothing free to relist with yet (eg. it's all locked in other open orders): try again
+            # next cycle instead of dropping the guarantee
+            return
         if create_sell_actions:
             closest = min(create_sell_actions, key=lambda action: action.order_data.price)
             closest.order_data.quantity += shortfall
@@ -2173,7 +2190,12 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             f"Guaranteed relist: bumping/adding an ask by {shortfall} {self.symbol} to cover recent buy "
             f"fill(s) not yet reflected in the book."
         )
-        self._pending_relist_base_amount = trading_constants.ZERO
+        # if the cap above reduced shortfall below what was actually owed, keep the remainder pending
+        # instead of dropping the guarantee -- it'll be retried (and hopefully fully covered) once more
+        # base frees up on a later cycle
+        self._pending_relist_base_amount = max(
+            self._pending_relist_base_amount - total_sell_create_amount - shortfall, trading_constants.ZERO
+        )
 
     def allocate_entry_ids_for_sell(self, quantity: decimal.Decimal) -> list:
         """
