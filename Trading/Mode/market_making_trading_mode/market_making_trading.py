@@ -939,6 +939,12 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         # would otherwise call save with this producer's still-empty freshly-constructed state and
         # overwrite the real persisted data on disk before it's ever loaded back in
         self._pnl_state_loaded: bool = False
+        # same guard, for save_protection_state()/load_protection_state() (drawdown breaker latch +
+        # high water mark, fill-rate cooldowns, pending relist, round-trip guard's last fill prices):
+        # confirmed live that these are otherwise pure in-memory state, silently reset on every restart
+        # -- including a latched drawdown breaker, whose whole point is a permanent halt pending manual
+        # review, defeated if any unrelated restart (eg. deploying a different fix) quietly clears it
+        self._protection_state_loaded: bool = False
 
         try:
             self._load_symbol_trading_config()
@@ -1056,6 +1062,7 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         await super().start()
         if self.healthy:
             await self.load_pnl_matching_state()
+            await self.load_protection_state()
             await self._register_pair_requirement_on_reference_exchange()
             self.logger.debug(f"Initializing orders creation")
             await self._ensure_market_making_orders_and_reschedule()
@@ -1516,6 +1523,7 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
                     self.logger.warning(f"{'Skipped iteration: ' if skip_iteration else ''}{error_details}")
                 if skip_iteration:
                     # all the orders to create can't actually be created and there is nothing to replace: nothing to do
+                    await self.save_protection_state()
                     return True
             # create action plan from ideal distribution
             order_actions_plan = self._get_replace_full_book_plan(
@@ -1536,6 +1544,7 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         order_actions_plan.trigger_source = trigger_source
         # 4. push orders creation and cancel plan
         await self._schedule_order_actions(order_actions_plan, current_price, symbol_market)
+        await self.save_protection_state()
         return True
 
     async def _send_missing_funds_critical_notification(self, missing_all_orders_sides) -> str:
@@ -2378,6 +2387,89 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             f"{len(self._own_sell_order_ids)} pending own sell order(s)"
         )
         self._pnl_state_loaded = True
+
+    def _protection_state_table_name(self) -> str:
+        return f"market_making_protection_state_{self.exchange_manager.exchange_name}_{self.symbol}".replace(
+            "/", "_"
+        )
+
+    async def save_protection_state(self) -> None:
+        """
+        Persist the drawdown breaker latch + high water mark, fill-rate breaker cooldowns, pending
+        post-buy relist amount, and round-trip guard's last fill prices, so they survive a bot restart
+        instead of silently resetting. Confirmed live as a real gap: a latched drawdown breaker's whole
+        purpose is a permanent halt pending manual review, but it was being silently cleared by any
+        restart, including ones unrelated to the breaker itself (eg. deploying a different fix).
+        """
+        if not self._protection_state_loaded:
+            # same startup-ordering hazard as save_pnl_matching_state(): saving before load has run
+            # would overwrite real persisted data with this producer's freshly-constructed defaults
+            return
+        run_db = self._get_pnl_matching_state_db()
+        if run_db is None:
+            return
+        row = {
+            "drawdown_breaker_triggered": self._drawdown_breaker_triggered,
+            "portfolio_value_high_water_mark": str(self._portfolio_value_high_water_mark),
+            "fill_rate_cooldown_until_by_side": {
+                side.value: cooldown_until
+                for side, cooldown_until in self._fill_rate_cooldown_until_by_side.items()
+            },
+            "pending_relist_base_amount": str(self._pending_relist_base_amount),
+            "last_fill_price_by_side": {
+                side.value: [str(price), fill_time]
+                for side, (price, fill_time) in self._last_fill_price_by_side.items()
+            },
+        }
+        try:
+            await run_db.replace_all(self._protection_state_table_name(), [row])
+            await run_db.flush()
+        except Exception as err:
+            # never let a persistence hiccup interrupt live order handling
+            self.logger.exception(err, True, f"Failed to save protection state: {err}")
+
+    async def load_protection_state(self) -> None:
+        run_db = self._get_pnl_matching_state_db()
+        if run_db is None:
+            self._protection_state_loaded = True
+            return
+        try:
+            rows = await run_db.all(self._protection_state_table_name())
+        except Exception as err:
+            self.logger.exception(err, True, f"Failed to load protection state: {err}")
+            self._protection_state_loaded = True
+            return
+        if not rows:
+            self._protection_state_loaded = True
+            return
+        row = rows[-1]
+        self._drawdown_breaker_triggered = row.get("drawdown_breaker_triggered", False)
+        hwm = row.get("portfolio_value_high_water_mark")
+        if hwm is not None:
+            self._portfolio_value_high_water_mark = decimal.Decimal(hwm)
+        self._fill_rate_cooldown_until_by_side = {
+            trading_enums.TradeOrderSide(side): cooldown_until
+            for side, cooldown_until in row.get("fill_rate_cooldown_until_by_side", {}).items()
+        }
+        pending_relist = row.get("pending_relist_base_amount")
+        if pending_relist is not None:
+            self._pending_relist_base_amount = decimal.Decimal(pending_relist)
+        self._last_fill_price_by_side = {
+            trading_enums.TradeOrderSide(side): (decimal.Decimal(price), fill_time)
+            for side, (price, fill_time) in row.get("last_fill_price_by_side", {}).items()
+        }
+        if self._drawdown_breaker_triggered:
+            self.logger.warning(
+                f"Restored a LATCHED portfolio drawdown breaker for {self.symbol} from a previous run: "
+                f"quoting remains permanently stopped pending manual review, unchanged by this restart."
+            )
+        else:
+            self.logger.debug(
+                f"Restored protection state for {self.symbol}: high water mark="
+                f"{float(self._portfolio_value_high_water_mark)}, "
+                f"{len(self._fill_rate_cooldown_until_by_side)} active fill-rate cooldown(s)"
+            )
+        self._protection_state_loaded = True
 
     def _clamp_to_budget(self, base: decimal.Decimal, quote: decimal.Decimal) -> (decimal.Decimal, decimal.Decimal):
         clamped_base = min(base, self.max_base_budget) if self.max_base_budget > trading_constants.ZERO else base

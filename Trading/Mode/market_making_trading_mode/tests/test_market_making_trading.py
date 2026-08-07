@@ -948,6 +948,81 @@ async def test_load_pnl_matching_state_swallows_read_errors():
         assert list(producer._unmatched_buy_entries) == []
 
 
+# --- protection state persistence (drawdown breaker, fill-rate cooldowns, relist, round-trip guard) ---
+
+async def test_save_protection_state_no_op_before_initial_load():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        fake_db = _FakeRunDatabase()
+        # a real latched breaker from a previous run, already on disk before this producer ever
+        # calls load_protection_state(): saving now with fresh-constructed defaults must not clobber it
+        fake_db.tables[producer._protection_state_table_name()] = [{
+            "drawdown_breaker_triggered": True,
+            "portfolio_value_high_water_mark": "1000",
+            "fill_rate_cooldown_until_by_side": {},
+            "pending_relist_base_amount": "0",
+            "last_fill_price_by_side": {},
+        }]
+        with mock.patch.object(producer, "_get_pnl_matching_state_db", mock.Mock(return_value=fake_db)):
+            assert not producer._protection_state_loaded
+            await producer.save_protection_state()
+            rows = await fake_db.all(producer._protection_state_table_name())
+        assert rows[0]["drawdown_breaker_triggered"] is True
+
+
+async def test_save_then_load_protection_state_round_trip():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        fake_db = _FakeRunDatabase()
+        with mock.patch.object(producer, "_get_pnl_matching_state_db", mock.Mock(return_value=fake_db)):
+            await producer.load_protection_state()
+
+            producer._drawdown_breaker_triggered = True
+            producer._portfolio_value_high_water_mark = decimal.Decimal("12345.67")
+            producer._fill_rate_cooldown_until_by_side[trading_enums.TradeOrderSide.SELL] = 999.0
+            producer._pending_relist_base_amount = decimal.Decimal("3.5")
+            producer._last_fill_price_by_side[trading_enums.TradeOrderSide.BUY] = (decimal.Decimal("100"), 500.0)
+            await producer.save_protection_state()
+
+            # simulate a restart: fresh in-memory defaults, then reload from the (fake) disk-backed db
+            producer._drawdown_breaker_triggered = False
+            producer._portfolio_value_high_water_mark = decimal.Decimal("0")
+            producer._fill_rate_cooldown_until_by_side.clear()
+            producer._pending_relist_base_amount = decimal.Decimal("0")
+            producer._last_fill_price_by_side.clear()
+
+            await producer.load_protection_state()
+
+        assert producer._drawdown_breaker_triggered is True
+        assert producer._portfolio_value_high_water_mark == decimal.Decimal("12345.67")
+        assert producer._fill_rate_cooldown_until_by_side == {trading_enums.TradeOrderSide.SELL: 999.0}
+        assert producer._pending_relist_base_amount == decimal.Decimal("3.5")
+        assert producer._last_fill_price_by_side == {
+            trading_enums.TradeOrderSide.BUY: (decimal.Decimal("100"), 500.0)
+        }
+
+
+async def test_save_protection_state_swallows_write_errors():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        broken_db = mock.Mock()
+        broken_db.replace_all = mock.AsyncMock(side_effect=RuntimeError("disk full"))
+        with mock.patch.object(producer, "_get_pnl_matching_state_db", mock.Mock(return_value=broken_db)):
+            producer._protection_state_loaded = True
+            # a persistence failure must never propagate and interrupt live order handling
+            await producer.save_protection_state()
+
+
+async def test_load_protection_state_swallows_read_errors():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        broken_db = mock.Mock()
+        broken_db.all = mock.AsyncMock(side_effect=RuntimeError("corrupt file"))
+        with mock.patch.object(producer, "_get_pnl_matching_state_db", mock.Mock(return_value=broken_db)):
+            await producer.load_protection_state()
+        assert producer._drawdown_breaker_triggered is False
+
+
 async def test_consumer_create_order_sell_tags_from_fifo_at_creation():
     symbol = "BTC/USDT"
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
