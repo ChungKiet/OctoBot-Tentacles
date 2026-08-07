@@ -1524,8 +1524,14 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
 
         # guaranteed post-buy relist: make sure recently bought inventory is (at least) covered by an
         # ask in this very plan, even when the normal recompute's steady-state ask sizing wouldn't
-        # otherwise reflect a sudden windfall from an abnormal buy fill
-        self._apply_pending_relist(order_actions_plan, reference_price, symbol_market)
+        # otherwise reflect a sudden windfall from an abnormal buy fill.
+        # Skipped while the sell side is breaker-paused (fill-rate or drawdown): confirmed live that
+        # this guarantee was unconditionally injecting/bumping a sell CreateOrderAction every cycle,
+        # completely defeating the fill-rate breaker's "pause sell quoting" -- a sell-side sweep kept
+        # triggering the breaker every ~15 minutes while sell orders kept being created the whole time
+        # anyway. The pending amount is preserved (not drained) so it's honored once the pause lifts.
+        if not sell_breaker_active:
+            self._apply_pending_relist(order_actions_plan, reference_price, symbol_market)
 
         order_actions_plan.trigger_source = trigger_source
         # 4. push orders creation and cancel plan
