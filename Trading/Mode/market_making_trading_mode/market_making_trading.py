@@ -2000,11 +2000,17 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         # balance push/local speculative bookkeeping can desync for minutes under heavy order replace
         # churn, self-correcting only on the next full REST resync). Bypass that local state entirely
         # and re-fetch balance straight from the exchange as a final ground-truth check before latching.
+        # TraderSimulator (paper trading) can't make an authenticated balance call (no real API key),
+        # so this confirmation step is only meaningful on a real exchange connection; on paper it falls
+        # back to the already-read local values and is reported as such rather than claiming a
+        # confirmation that didn't actually happen
+        fresh_fetch_succeeded = True
         try:
             fresh_balance = await self.exchange_manager.exchange.get_balance()
             fresh_total_base = fresh_balance.get(base, {}).get("total", trading_constants.ZERO)
             fresh_total_quote = fresh_balance.get(quote, {}).get("total", trading_constants.ZERO)
         except Exception as err:
+            fresh_fetch_succeeded = False
             self.logger.warning(f"Failed to fetch a confirmation balance before latching the drawdown breaker: {err}")
             fresh_total_base, fresh_total_quote = total_base, total_quote
         fresh_clamped_base, fresh_clamped_quote = self._clamp_to_budget(fresh_total_base, fresh_total_quote)
@@ -2024,11 +2030,16 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             self._drawdown_breach_first_seen_at = None
             return
         self._drawdown_breaker_triggered = True
+        confirmation_note = (
+            "confirmed via a fresh exchange balance fetch" if fresh_fetch_succeeded
+            else "fresh balance fetch unavailable (eg. paper trading has no real API key), "
+                 "based on the locally-tracked reading"
+        )
         error_details = (
             f"{self.symbol} portfolio value ({float(fresh_portfolio_value)}) dropped "
             f"{float(fresh_drawdown_percent):.2f}% below its recent high ({float(self._portfolio_value_high_water_mark)}), "
             f"beyond the configured {float(self.max_portfolio_drawdown_percent)}% limit, sustained for at "
-            f"least {self.drawdown_confirmation_seconds}s (confirmed via a fresh exchange balance fetch). "
+            f"least {self.drawdown_confirmation_seconds}s ({confirmation_note}). "
             f"All quoting on both sides is now permanently stopped for this run: cancelling every "
             f"order and refusing to create new ones. This requires manual review before restarting."
         )
