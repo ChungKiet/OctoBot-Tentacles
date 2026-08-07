@@ -2476,11 +2476,23 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         clamped_quote = min(quote, self.max_quote_budget) if self.max_quote_budget > trading_constants.ZERO else quote
         return clamped_base, clamped_quote
 
+    # confirmed live on safetrade: creating an order that uses 100% of reported "available" base
+    # fails with insufficient_balance / PortfolioNegativeValueError, because the exchange actually
+    # reserves quantity * (1 + fee_rate) of base for a sell order (observed exactly the configured
+    # 0.1% maker/taker fee as the shortfall), not just quantity -- "available" doesn't account for
+    # that reservation overhead. Repeats every cycle once available is reduced to a small leftover
+    # sliver (eg. after a guaranteed relist), spamming failed order-creation calls indefinitely since
+    # nothing here ever corrects for it. A flat safety margin comfortably covers this (and any
+    # similar fee-reservation quirk on other exchanges) without materially affecting sizing.
+    _AVAILABLE_FUNDS_SAFETY_MARGIN = decimal.Decimal("0.995")
+
     def _get_available_funds(self) -> (decimal.Decimal, decimal.Decimal):
         base, quote = symbol_util.parse_symbol(self.symbol).base_and_quote()
         return (
-            trading_api.get_portfolio_currency(self.exchange_manager, base).available,
+            trading_api.get_portfolio_currency(self.exchange_manager, base).available
+            * self._AVAILABLE_FUNDS_SAFETY_MARGIN,
             trading_api.get_portfolio_currency(self.exchange_manager, quote).available
+            * self._AVAILABLE_FUNDS_SAFETY_MARGIN
         )
 
     def _get_all_theoretically_available_funds(self, open_orders: list) -> (decimal.Decimal, decimal.Decimal):
