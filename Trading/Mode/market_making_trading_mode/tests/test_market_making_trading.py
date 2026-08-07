@@ -1453,6 +1453,34 @@ async def test_handle_market_making_orders_cancels_existing_orders_when_breaker_
             assert all(o.side == trading_enums.TradeOrderSide.SELL for o in open_orders)
 
 
+async def test_pending_relist_does_not_override_sell_side_fill_rate_breaker():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        price = decimal.Decimal(1000)
+        # a recent buy fill left inventory pending relist...
+        producer._pending_relist_base_amount = decimal.Decimal("1")
+        # ...but the sell side is currently breaker-paused (eg. an abnormal sell fill burst) --
+        # confirmed live: _apply_pending_relist used to unconditionally inject/bump a sell
+        # CreateOrderAction every cycle regardless of this, completely defeating the breaker's pause
+        producer._fill_rate_cooldown_until_by_side[trading_enums.TradeOrderSide.SELL] = (
+            exchange_manager.exchange.get_exchange_current_time() + 10_000
+        )
+        with mock.patch.object(
+            producer, "_get_reference_price", mock.AsyncMock(return_value=price)
+        ), mock.patch.object(
+            producer, "_get_daily_volume", mock.AsyncMock(return_value=(decimal.Decimal(1), decimal.Decimal(1000)))
+        ):
+            assert await producer._handle_market_making_orders(price, SYMBOL_MARKET, "ref_price", False) is True
+            for _ in range(20):
+                await asyncio_tools.wait_asyncio_next_cycle()
+            open_orders = exchange_manager.exchange_personal_data.orders_manager.get_open_orders(symbol)
+            # sells are paused: only buys got created, no relist-injected sell either
+            assert open_orders
+            assert all(o.side == trading_enums.TradeOrderSide.BUY for o in open_orders)
+        # the guarantee isn't dropped: it's preserved to be honored once the pause lifts
+        assert producer._pending_relist_base_amount == decimal.Decimal("1")
+
+
 # --- cap ideal orders to available funds (guaranteed-relist edge case fix) ---
 
 def _make_book_order(side, price, amount):
