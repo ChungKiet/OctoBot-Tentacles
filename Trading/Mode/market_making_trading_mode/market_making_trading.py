@@ -808,14 +808,21 @@ class MarketMakingTradingModeConsumer(trading_modes.AbstractTradingModeConsumer)
         self, selling, base_available, quote_available, order_quantity, order_price,
         order_desc, currency, market, **kwargs
     ):
+        # confirmed live: this comparison alone isn't enough to guarantee the exchange will accept the
+        # order -- some exchanges (eg. Safetrade) actually reserve quantity * (1 + fee_rate) of base for
+        # a sell order, not just quantity, so an order sized to exactly 100% of "available" can pass this
+        # check yet still be rejected as insufficient_balance / PortfolioNegativeValueError by the
+        # exchange itself. This is the last choke point before any order (regardless of which upstream
+        # sizing logic produced it) actually reaches the exchange, so apply the same safety margin here
+        # as a final backstop, independent of whatever margin upstream sizing did or didn't apply.
         skip_message = ""
         if selling:
-            if base_available < order_quantity:
+            if base_available * MarketMakingTradingModeProducer._AVAILABLE_FUNDS_SAFETY_MARGIN < order_quantity:
                 skip_message = (
                     f"{order_desc}: "
                     f"not enough {currency}: available: {base_available}, required: {order_quantity}"
                 )
-        elif quote_available < order_quantity * order_price:
+        elif quote_available * MarketMakingTradingModeProducer._AVAILABLE_FUNDS_SAFETY_MARGIN < order_quantity * order_price:
             skip_message = (
                 f"Skipping {order_desc}: not enough {market}: available: {quote_available}, "
                 f"required: {order_quantity * order_price}"

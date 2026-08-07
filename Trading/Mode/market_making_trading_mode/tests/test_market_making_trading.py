@@ -811,7 +811,7 @@ async def test_consumer_create_order_buy_does_not_touch_fifo_state():
         producer.register_buy_fill_for_pnl_matching("buy-1", decimal.Decimal("2"))
         order_data = market_making_trading.OrderData(
             side=trading_enums.TradeOrderSide.BUY,
-            quantity=decimal.Decimal("1"),
+            quantity=decimal.Decimal("0.9"),
             price=decimal.Decimal("1000"),
             symbol=symbol,
         )
@@ -827,7 +827,7 @@ async def test_consumer_create_order_registers_own_buy_order():
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
         order_data = market_making_trading.OrderData(
             side=trading_enums.TradeOrderSide.BUY,
-            quantity=decimal.Decimal("1"),
+            quantity=decimal.Decimal("0.9"),
             price=decimal.Decimal("1000"),
             symbol=symbol,
         )
