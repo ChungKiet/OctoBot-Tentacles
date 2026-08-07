@@ -204,7 +204,6 @@ class SafetradeClient:
                     {k: v for k, v in params.items() if v is not None}
                 )
             self.last_request_url = url
-            headers = self._auth_headers() if authenticated else self._public_headers()
 
             # Primary: curl_cffi with Chrome TLS fingerprint (bypasses CF WAF)
             status_code = 0
@@ -222,6 +221,12 @@ class SafetradeClient:
                 last_network_error = None
                 for attempt in range(self.REQUEST_RETRY_ATTEMPTS):
                     try:
+                        # regenerate auth headers (nonce + signature) on every attempt, not once
+                        # before the loop: confirmed live as the cause of escalating nonce_expired
+                        # errors -- a nonce generated before a ~30s connect timeout plus retry
+                        # delay is stale by the time a later attempt actually reaches the server,
+                        # and Safetrade correctly rejects it once it exceeds their freshness window
+                        headers = self._auth_headers() if authenticated else self._public_headers()
                         async with _CffiSession(impersonate="chrome136") as _sess:
                             _kw: dict = {'headers': headers, 'timeout': 30}
                             if data is not None:
@@ -243,7 +248,8 @@ class SafetradeClient:
                 if last_network_error is not None:
                     raise last_network_error
             else:
-                # Fallback: subprocess curl
+                # Fallback: subprocess curl (single-shot, no retry loop -- no nonce-staleness risk)
+                headers = self._auth_headers() if authenticated else self._public_headers()
                 cmd = [
                     'curl', '-s', '-X', method.upper(),
                     '--max-time', '30', '-L', '-w', '\n%{http_code}',
