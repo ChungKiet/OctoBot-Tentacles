@@ -1301,7 +1301,7 @@ async def test_apply_pending_relist_no_op_when_nothing_pending():
     symbol = "BTC/USDT"
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
         plan = market_making_trading.OrdersUpdatePlan()
-        producer._apply_pending_relist(plan, decimal.Decimal("1000"), SYMBOL_MARKET)
+        producer._apply_pending_relist(plan, decimal.Decimal("1000"), SYMBOL_MARKET, decimal.Decimal("1000"))
         assert plan.order_actions == []
         assert producer._pending_relist_base_amount == decimal.Decimal("0")
 
@@ -1312,7 +1312,7 @@ async def test_apply_pending_relist_already_covered_by_recompute():
         producer._pending_relist_base_amount = decimal.Decimal("1")
         sell_action = _make_create_sell_action("1010", decimal.Decimal("2"))
         plan = market_making_trading.OrdersUpdatePlan([sell_action])
-        producer._apply_pending_relist(plan, decimal.Decimal("1000"), SYMBOL_MARKET)
+        producer._apply_pending_relist(plan, decimal.Decimal("1000"), SYMBOL_MARKET, decimal.Decimal("1000"))
         # already >= the pending amount: left untouched
         assert sell_action.order_data.quantity == decimal.Decimal("2")
         assert len(plan.order_actions) == 1
@@ -1326,7 +1326,7 @@ async def test_apply_pending_relist_bumps_closest_ask_on_shortfall():
         closer_sell = _make_create_sell_action("1010", decimal.Decimal("1"))
         farther_sell = _make_create_sell_action("1020", decimal.Decimal("1"))
         plan = market_making_trading.OrdersUpdatePlan([farther_sell, closer_sell])
-        producer._apply_pending_relist(plan, decimal.Decimal("1000"), SYMBOL_MARKET)
+        producer._apply_pending_relist(plan, decimal.Decimal("1000"), SYMBOL_MARKET, decimal.Decimal("1000"))
         # shortfall = 5 - (1 + 1) = 3, added to the closest-priced (lowest price) sell create action
         assert closer_sell.order_data.quantity == decimal.Decimal("4")
         assert farther_sell.order_data.quantity == decimal.Decimal("1")
@@ -1338,7 +1338,7 @@ async def test_apply_pending_relist_adds_new_ask_when_none_exist():
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):
         producer._pending_relist_base_amount = decimal.Decimal("3")
         plan = market_making_trading.OrdersUpdatePlan()
-        producer._apply_pending_relist(plan, decimal.Decimal("1000"), SYMBOL_MARKET)
+        producer._apply_pending_relist(plan, decimal.Decimal("1000"), SYMBOL_MARKET, decimal.Decimal("1000"))
         assert len(plan.order_actions) == 1
         action = plan.order_actions[0]
         assert isinstance(action, market_making_trading.CreateOrderAction)
@@ -1349,6 +1349,32 @@ async def test_apply_pending_relist_adds_new_ask_when_none_exist():
             float(decimal.Decimal("1000") * (decimal.Decimal("1") + producer.order_book_distribution.min_spread))
         )
         assert producer._pending_relist_base_amount == decimal.Decimal("0")
+
+
+async def test_apply_pending_relist_caps_shortfall_to_available_base():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        # confirmed live: relisting the raw filled quantity verbatim can exceed what's actually free
+        # (eg. exchange fee-reservation overhead) -- must cap to available_base, not apply it blindly
+        producer._pending_relist_base_amount = decimal.Decimal("5")
+        plan = market_making_trading.OrdersUpdatePlan()
+        producer._apply_pending_relist(plan, decimal.Decimal("1000"), SYMBOL_MARKET, decimal.Decimal("2"))
+        assert len(plan.order_actions) == 1
+        action = plan.order_actions[0]
+        assert action.order_data.quantity == decimal.Decimal("2")
+        # the uncovered remainder (5 - 2 = 3) stays pending for a later cycle, not dropped
+        assert producer._pending_relist_base_amount == decimal.Decimal("3")
+
+
+async def test_apply_pending_relist_defers_entirely_when_nothing_available():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer._pending_relist_base_amount = decimal.Decimal("5")
+        plan = market_making_trading.OrdersUpdatePlan()
+        producer._apply_pending_relist(plan, decimal.Decimal("1000"), SYMBOL_MARKET, decimal.Decimal("0"))
+        assert plan.order_actions == []
+        # nothing created, and the full guarantee is preserved for later instead of being dropped
+        assert producer._pending_relist_base_amount == decimal.Decimal("5")
 
 
 async def test_order_filled_callback_buy_sets_pending_relist_amount():
