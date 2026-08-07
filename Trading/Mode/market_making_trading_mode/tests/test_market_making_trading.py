@@ -1846,6 +1846,48 @@ async def test_portfolio_drawdown_breaker_triggers_once_breach_is_sustained():
         assert producer._is_drawdown_breaker_active() is True
 
 
+async def test_portfolio_drawdown_breaker_skips_latch_when_fresh_fetch_shows_healthy():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
+        producer.drawdown_confirmation_seconds = 0
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("1000"))
+        await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
+        # locally-tracked reading shows a 20% breach, but a fresh exchange fetch shows the account is
+        # actually fine (eg. local bookkeeping desynced under heavy order replace churn) -- confirmed
+        # live as a real false-positive mode, must not latch on the stale local reading alone
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("800"))
+        with mock.patch.object(
+            exchange_manager.exchange, "get_balance",
+            mock.AsyncMock(return_value={"USDT": {"total": decimal.Decimal("1000")}, "BTC": {"total": decimal.Decimal("0")}})
+        ), mock.patch.object(
+            producer, "sent_once_critical_notification", mock.AsyncMock()
+        ) as notification_mock:
+            await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
+            notification_mock.assert_not_awaited()
+        assert producer._is_drawdown_breaker_active() is False
+        assert producer._drawdown_breach_first_seen_at is None
+
+
+async def test_portfolio_drawdown_breaker_latches_when_fresh_fetch_confirms_breach():
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer.max_portfolio_drawdown_percent = decimal.Decimal("10")
+        producer.drawdown_confirmation_seconds = 0
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("1000"))
+        await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
+        _set_portfolio_totals(exchange_manager, base=decimal.Decimal("0"), quote=decimal.Decimal("800"))
+        with mock.patch.object(
+            exchange_manager.exchange, "get_balance",
+            mock.AsyncMock(return_value={"USDT": {"total": decimal.Decimal("800")}, "BTC": {"total": decimal.Decimal("0")}})
+        ), mock.patch.object(
+            producer, "sent_once_critical_notification", mock.AsyncMock()
+        ) as notification_mock:
+            await producer._check_portfolio_drawdown_breaker(decimal.Decimal("1"))
+            notification_mock.assert_awaited_once()
+        assert producer._is_drawdown_breaker_active() is True
+
+
 async def test_portfolio_drawdown_breaker_latches_no_auto_resume():
     symbol = "BTC/USDT"
     async with _get_tools(symbol) as (producer, consumer, exchange_manager):

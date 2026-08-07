@@ -1989,12 +1989,40 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
             self._drawdown_breach_first_seen_at = now
         if now - self._drawdown_breach_first_seen_at < self.drawdown_confirmation_seconds:
             return
+        # about to permanently halt a live-money bot: confirmed live that the locally-tracked total can
+        # still read wrong here even after the churn-quiet window and confirmation delay above (exchange
+        # balance push/local speculative bookkeeping can desync for minutes under heavy order replace
+        # churn, self-correcting only on the next full REST resync). Bypass that local state entirely
+        # and re-fetch balance straight from the exchange as a final ground-truth check before latching.
+        try:
+            fresh_balance = await self.exchange_manager.exchange.get_balance()
+            fresh_total_base = fresh_balance.get(base, {}).get("total", trading_constants.ZERO)
+            fresh_total_quote = fresh_balance.get(quote, {}).get("total", trading_constants.ZERO)
+        except Exception as err:
+            self.logger.warning(f"Failed to fetch a confirmation balance before latching the drawdown breaker: {err}")
+            fresh_total_base, fresh_total_quote = total_base, total_quote
+        fresh_clamped_base, fresh_clamped_quote = self._clamp_to_budget(fresh_total_base, fresh_total_quote)
+        fresh_portfolio_value = fresh_clamped_quote + fresh_clamped_base * reference_price
+        self._portfolio_value_high_water_mark = max(self._portfolio_value_high_water_mark, fresh_portfolio_value)
+        fresh_drawdown_percent = (
+            (self._portfolio_value_high_water_mark - fresh_portfolio_value)
+            / self._portfolio_value_high_water_mark * trading_constants.ONE_HUNDRED
+        ) if self._portfolio_value_high_water_mark > trading_constants.ZERO else trading_constants.ZERO
+        if fresh_drawdown_percent <= self.max_portfolio_drawdown_percent:
+            self.logger.warning(
+                f"Portfolio drawdown breaker: locally-tracked {self.symbol} value ({float(portfolio_value)}) "
+                f"read a {float(drawdown_percent):.2f}% breach, but a fresh exchange balance fetch shows "
+                f"{float(fresh_portfolio_value)} ({float(fresh_drawdown_percent):.2f}% below high water mark) "
+                f"-- within limits. Treating the local reading as stale and not latching."
+            )
+            self._drawdown_breach_first_seen_at = None
+            return
         self._drawdown_breaker_triggered = True
         error_details = (
-            f"{self.symbol} portfolio value ({float(portfolio_value)}) dropped "
-            f"{float(drawdown_percent):.2f}% below its recent high ({float(self._portfolio_value_high_water_mark)}), "
+            f"{self.symbol} portfolio value ({float(fresh_portfolio_value)}) dropped "
+            f"{float(fresh_drawdown_percent):.2f}% below its recent high ({float(self._portfolio_value_high_water_mark)}), "
             f"beyond the configured {float(self.max_portfolio_drawdown_percent)}% limit, sustained for at "
-            f"least {self.drawdown_confirmation_seconds}s. "
+            f"least {self.drawdown_confirmation_seconds}s (confirmed via a fresh exchange balance fetch). "
             f"All quoting on both sides is now permanently stopped for this run: cancelling every "
             f"order and refusing to create new ones. This requires manual review before restarting."
         )
