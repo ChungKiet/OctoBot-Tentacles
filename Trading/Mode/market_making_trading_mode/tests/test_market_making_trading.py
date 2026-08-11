@@ -837,6 +837,113 @@ async def test_consumer_create_order_registers_own_buy_order():
         assert created_orders[0].order_id in producer._own_buy_order_ids
 
 
+async def test_consumer_create_order_skips_self_cross():
+    # reproduces the race condition found live: order replace cancels/creates one level at a time
+    # (see _get_alternated_cancel_and_create_order_actions), so a new order can be submitted while a
+    # stale, further-out order on the opposite side is still open on the exchange. If the new order's
+    # price reaches past that still-open order, create_order must refuse it rather than let the two
+    # match each other for real -- checked here directly, independently of whatever produced the
+    # crossing price upstream.
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        stale_sell = market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.SELL,
+            quantity=decimal.Decimal("0.01"),
+            price=decimal.Decimal("999"),
+            symbol=symbol,
+        )
+        created = await consumer.create_order(stale_sell, decimal.Decimal("1000"), SYMBOL_MARKET)
+        assert len(created) == 1
+
+        # a new buy priced at or above that still-open sell would cross it: must be skipped
+        crossing_buy = market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.BUY,
+            quantity=decimal.Decimal("0.01"),
+            price=decimal.Decimal("999"),
+            symbol=symbol,
+        )
+        assert await consumer.create_order(crossing_buy, decimal.Decimal("1000"), SYMBOL_MARKET) == []
+
+        # even further past the stale sell: still skipped
+        far_crossing_buy = market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.BUY,
+            quantity=decimal.Decimal("0.01"),
+            price=decimal.Decimal("1050"),
+            symbol=symbol,
+        )
+        assert await consumer.create_order(far_crossing_buy, decimal.Decimal("1000"), SYMBOL_MARKET) == []
+
+        # a non-crossing buy (below the stale sell) is unaffected
+        safe_buy = market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.BUY,
+            quantity=decimal.Decimal("0.01"),
+            price=decimal.Decimal("998"),
+            symbol=symbol,
+        )
+        assert len(await consumer.create_order(safe_buy, decimal.Decimal("1000"), SYMBOL_MARKET)) == 1
+
+
+async def test_consumer_create_order_skips_self_cross_symmetric_sell_side():
+    # same guard, opposite direction: a new sell priced at or below a still-open stale buy is skipped
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        stale_buy = market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.BUY,
+            quantity=decimal.Decimal("0.01"),
+            price=decimal.Decimal("1001"),
+            symbol=symbol,
+        )
+        created = await consumer.create_order(stale_buy, decimal.Decimal("1000"), SYMBOL_MARKET)
+        assert len(created) == 1
+
+        crossing_sell = market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.SELL,
+            quantity=decimal.Decimal("0.01"),
+            price=decimal.Decimal("1001"),
+            symbol=symbol,
+        )
+        assert await consumer.create_order(crossing_sell, decimal.Decimal("1000"), SYMBOL_MARKET) == []
+
+        safe_sell = market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.SELL,
+            quantity=decimal.Decimal("0.01"),
+            price=decimal.Decimal("1002"),
+            symbol=symbol,
+        )
+        assert len(await consumer.create_order(safe_sell, decimal.Decimal("1000"), SYMBOL_MARKET)) == 1
+
+
+async def test_consumer_create_order_skips_self_cross_during_cancel_confirmation_grace_period():
+    # some exchanges (confirmed on Safetrade) accept a cancel request while the order is still
+    # "queued" for removal, not actually off the live book yet -- so the order can vanish from
+    # OctoBot's local open-orders view before the exchange has genuinely removed it. This guards that
+    # gap: a just-cancelled price stays "dangerous" for CANCEL_CONFIRMATION_GRACE_SECONDS even though
+    # it's no longer in get_open_orders(), and stops blocking once the grace period elapses.
+    symbol = "BTC/USDT"
+    async with _get_tools(symbol) as (producer, consumer, exchange_manager):
+        producer._record_cancel_for_self_cross_guard(trading_enums.TradeOrderSide.SELL, decimal.Decimal("999"))
+
+        crossing_buy = market_making_trading.OrderData(
+            side=trading_enums.TradeOrderSide.BUY,
+            quantity=decimal.Decimal("0.01"),
+            price=decimal.Decimal("999"),
+            symbol=symbol,
+        )
+        with mock.patch.object(
+            exchange_manager.exchange, "get_exchange_current_time",
+            return_value=exchange_manager.exchange.get_exchange_current_time(),
+        ):
+            assert await consumer.create_order(crossing_buy, decimal.Decimal("1000"), SYMBOL_MARKET) == []
+
+        # once the grace period has elapsed, the same price is no longer blocked
+        future_time = (
+            exchange_manager.exchange.get_exchange_current_time()
+            + producer.CANCEL_CONFIRMATION_GRACE_SECONDS + 1
+        )
+        with mock.patch.object(exchange_manager.exchange, "get_exchange_current_time", return_value=future_time):
+            assert len(await consumer.create_order(crossing_buy, decimal.Decimal("1000"), SYMBOL_MARKET)) == 1
+
+
 class _FakeRunDatabase:
     def __init__(self):
         self.tables = {}

@@ -689,6 +689,9 @@ class MarketMakingTradingModeConsumer(trading_modes.AbstractTradingModeConsumer)
                 try:
                     await self.trading_mode.cancel_order(action.order)
                     cancelled_orders.append(action.order.order_id)
+                    self.trading_mode.producers[0]._record_cancel_for_self_cross_guard(
+                        action.order.side, action.order.origin_price
+                    )
                 except trading_errors.UnexpectedExchangeSideOrderStateError as err:
                     own_cancelled_ids.discard(action.order.order_id)
                     self.logger.warning(f"Skipped order cancel: {err}, order: {str(action.order)}")
@@ -749,7 +752,7 @@ class MarketMakingTradingModeConsumer(trading_modes.AbstractTradingModeConsumer)
                     )
                     should_skip, skip_message = self._should_skip(
                         selling, base_available, quote_available, order_quantity, order_price, order_desc, currency,
-                        market, **kwargs
+                        market, order_data.symbol, **kwargs
                     )
                     if should_skip:
                         self.logger.warning(f"Skipping {skip_message}")
@@ -806,7 +809,7 @@ class MarketMakingTradingModeConsumer(trading_modes.AbstractTradingModeConsumer)
 
     def _should_skip(
         self, selling, base_available, quote_available, order_quantity, order_price,
-        order_desc, currency, market, **kwargs
+        order_desc, currency, market, symbol, **kwargs
     ):
         # confirmed live: this comparison alone isn't enough to guarantee the exchange will accept the
         # order -- some exchanges (eg. Safetrade) actually reserve quantity * (1 + fee_rate) of base for
@@ -827,7 +830,26 @@ class MarketMakingTradingModeConsumer(trading_modes.AbstractTradingModeConsumer)
                 f"Skipping {order_desc}: not enough {market}: available: {quote_available}, "
                 f"required: {order_quantity * order_price}"
             )
+        if not skip_message:
+            skip_message = self._get_self_cross_skip_message(selling, order_price, symbol, order_desc)
         return bool(skip_message), skip_message
+
+    def _get_self_cross_skip_message(self, selling, order_price, symbol, order_desc) -> str:
+        open_orders = self.exchange_manager.exchange_personal_data.orders_manager.get_open_orders(symbol)
+        opposite_side = trading_enums.TradeOrderSide.BUY if selling else trading_enums.TradeOrderSide.SELL
+        opposite_prices = [o.origin_price for o in open_orders if o.side is opposite_side]
+        opposite_prices += self.trading_mode.producers[0]._get_recently_cancelled_opposite_prices(opposite_side)
+        if not opposite_prices:
+            return ""
+        if selling:
+            best_opposite_bid = max(opposite_prices)
+            if order_price <= best_opposite_bid:
+                return f"{order_desc}: would cross own open or recently-cancelled buy order at {best_opposite_bid}"
+        else:
+            best_opposite_ask = min(opposite_prices)
+            if order_price >= best_opposite_ask:
+                return f"{order_desc}: would cross own open or recently-cancelled sell order at {best_opposite_ask}"
+        return ""
 
 
 class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer):
@@ -836,6 +858,8 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
     INIT_RETRY_TIMER = 5
     REFERENCE_PRICE_INIT_DELAY = 60 # allow 60s before logging missing reference prices as error
     ORDERS_DESC = "market making"
+    # grace period after a cancel before its price level is considered free again
+    CANCEL_CONFIRMATION_GRACE_SECONDS = 2.0
 
 
     def __init__(self, channel, config, trading_mode, exchange_manager):
@@ -884,6 +908,12 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         # can't repeatedly realize a loss no matter how quickly it's repeated
         self.round_trip_guard_seconds: float = 0
         self._last_fill_price_by_side: dict[trading_enums.TradeOrderSide, tuple] = {}
+
+        # self-cross guard's cancel-confirmation grace period (see CANCEL_CONFIRMATION_GRACE_SECONDS
+        # and _get_self_cross_skip_message): (price, cancelled_at) entries per side, pruned lazily
+        self._recently_cancelled_by_side: dict[trading_enums.TradeOrderSide, list] = (
+            collections.defaultdict(list)
+        )
 
         # portfolio drawdown circuit breaker: last-resort kill switch. Tracks managed portfolio value
         # (quote terms) against its rolling high-water mark; once triggered it's a permanent latch for
@@ -1946,6 +1976,27 @@ class MarketMakingTradingModeProducer(trading_modes.AbstractTradingModeProducer)
         self._last_fill_price_by_side[side] = (
             filled_price, self.exchange_manager.exchange.get_exchange_current_time()
         )
+
+    def _record_cancel_for_self_cross_guard(
+        self, side: trading_enums.TradeOrderSide, cancelled_price: decimal.Decimal
+    ) -> None:
+        # see CANCEL_CONFIRMATION_GRACE_SECONDS: keep this cancelled price "dangerous" for a short
+        # grace period even though it's already gone from the local open orders, in case the exchange
+        # hasn't actually removed it from the live book yet
+        self._recently_cancelled_by_side[side].append(
+            (cancelled_price, self.exchange_manager.exchange.get_exchange_current_time())
+        )
+
+    def _get_recently_cancelled_opposite_prices(
+        self, opposite_side: trading_enums.TradeOrderSide
+    ) -> list:
+        now = self.exchange_manager.exchange.get_exchange_current_time()
+        fresh = [
+            (price, cancelled_at) for price, cancelled_at in self._recently_cancelled_by_side[opposite_side]
+            if now - cancelled_at <= self.CANCEL_CONFIRMATION_GRACE_SECONDS
+        ]
+        self._recently_cancelled_by_side[opposite_side] = fresh  # prune expired entries while we're at it
+        return [price for price, _ in fresh]
 
     def _is_drawdown_breaker_active(self) -> bool:
         return self._drawdown_breaker_triggered
