@@ -501,6 +501,11 @@ class OrderBookDistribution:
             raise ValueError(
                 f"A maximum of {MAX_HANDLED_BIDS_ORDERS} bids is supported"
             )
+        if self.min_spread <= trading_constants.ZERO:
+            raise ValueError(
+                f"Minimum spread must be strictly positive to avoid a self-crossing order book. "
+                f"Minimum spread: {float(self.min_spread)}"
+            )
         if self.max_spread <= self.min_spread:
             raise ValueError(
                 f"Maximum spread ({float(self.max_spread)}) must be larger than "

@@ -225,6 +225,15 @@ def test_validate_config(distribution):
         distribution.validate_config()
     distribution.bids_count = order_book_distribution.MAX_HANDLED_BIDS_ORDERS
 
+    # min_spread must be strictly positive (a non-positive value collapses the innermost bid and ask
+    # onto the same reference price, producing a self-crossing order book)
+    distribution.min_spread = decimal.Decimal("0")
+    with pytest.raises(ValueError):
+        distribution.validate_config()
+    distribution.min_spread = decimal.Decimal("-1")
+    with pytest.raises(ValueError):
+        distribution.validate_config()
+
     # min spread
     distribution.min_spread = distribution.max_spread
     with pytest.raises(ValueError):
